@@ -32,6 +32,8 @@ BYTE CITY — AI Hackathon · RUET CSE Fest 2K27 · Mission 01 (online prelimina
 
 ## Architecture
 
+![Night Watch architecture](Architecture.png)
+
 ```
                          POST /decide
                               │

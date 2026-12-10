@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -49,25 +50,62 @@ def wave_order(deliveries: list[dict]) -> list[dict]:
     """Order deliveries by their wave order, as the grader sends them.
 
     Deliveries carry a "wave" tag. The "seq" wave is the in-order stream and is
-    delivered in ascending seq. Each "ooo" wave in the night's "waves" list names the
-    seqs of a block that arrives out of order, in the order the grader sends them;
-    those come after the seq wave.
+    delivered in ascending seq. Each "ooo" wave in the night's "waves" list names
+    the seqs of a block that arrives out of order, in the order the grader sends
+    them.
+
+    The block sits **at the position of its own seqs**, not at the end of the
+    night. Night 0's block is seqs 3 and 4, so the grader sends 1, 2, 4, 3,
+    5, 6, 7 - the block lands just before seq 5, where its seqs belong.
     """
-    ordered: list[dict] = []
-
-    seq_wave = [d for d in deliveries if d.get("wave") == "seq"]
-    seq_wave.sort(key=lambda d: d["event"]["seq"])
-    ordered.extend(seq_wave)
-
     by_seq = {d["event"]["seq"]: d for d in deliveries}
+
+    seq_stream = sorted(
+        (d for d in deliveries if d.get("wave") != "ooo"),
+        key=lambda d: d["event"]["seq"],
+    )
+
+    # The out-of-order blocks, in the order the night's "waves" list names them.
+    blocks: list[list[int]] = []
     for wave in _night_waves():
         if wave.get("kind") != "ooo":
             continue
-        for seq in wave.get("order", []):
-            delivery = by_seq.get(seq)
-            if delivery is not None:
-                ordered.append(delivery)
+        block = [seq for seq in wave.get("order", []) if seq in by_seq]
+        if block:
+            blocks.append(block)
+
+    ordered: list[dict] = []
+    for delivery in seq_stream:
+        seq = delivery["event"]["seq"]
+        # A block whose seqs all come BEFORE this one goes here.
+        for block in list(blocks):
+            if max(block) < seq:
+                ordered.extend(by_seq[s] for s in block)
+                blocks.remove(block)
+        ordered.append(delivery)
+
+    # Any block the seq stream did not place.
+    for block in blocks:
+        ordered.extend(by_seq[s] for s in block)
+
+    # Anything the waves did not name at all.
+    for delivery in deliveries:
+        if delivery not in ordered:
+            ordered.append(delivery)
     return ordered
+
+
+def ooo_blocks(deliveries: list[dict]) -> list[list[int]]:
+    """The out-of-order blocks of the night, each in the grader's order."""
+    by_seq = {d["event"]["seq"]: d for d in deliveries}
+    blocks: list[list[int]] = []
+    for wave in _night_waves():
+        if wave.get("kind") != "ooo":
+            continue
+        block = [seq for seq in wave.get("order", []) if seq in by_seq]
+        if block:
+            blocks.append(block)
+    return blocks
 
 
 def _night_waves() -> list[dict]:
@@ -112,13 +150,50 @@ def main() -> int:
         return 1
 
     failures = 0
+    answers: dict[int, tuple[int, Any]] = {}
+
+    # The out-of-order block is sent CONCURRENTLY, the way the grader sends
+    # it. The service waits up to gap_timeout_ms for the missing seq, so the
+    # late event has to arrive while the early one is still waiting. Send the
+    # block one delivery at a time and the service will have given up on the
+    # missing seq by the time it arrives.
+    blocks = ooo_blocks(deliveries) if args.order == "wave" else []
+    block_of: dict[int, list[int]] = {}
+    for block in blocks:
+        for seq in block:
+            block_of[seq] = block
+
+    sent_blocks: set[int] = set()
+    for delivery in deliveries:
+        seq = delivery["event"]["seq"]
+        block = block_of.get(seq)
+        if block is None:
+            answers[seq] = request(args.base, "POST", "/decide", delivery["event"])
+            continue
+        if id(block) in sent_blocks:
+            continue
+        sent_blocks.add(id(block))
+
+        threads: list[threading.Thread] = []
+        for member in block:
+            member_delivery = next(d for d in deliveries if d["event"]["seq"] == member)
+            thread = threading.Thread(
+                target=lambda s=member, e=member_delivery["event"]: answers.__setitem__(
+                    s, request(args.base, "POST", "/decide", e)
+                )
+            )
+            thread.start()
+            threads.append(thread)
+        for thread in threads:
+            thread.join()
+
     for delivery in deliveries:
         event = delivery["event"]
         seq = event["seq"]
         want_status = delivery["status"]
         want_body = delivery["body"]
 
-        got_status, got_body = request(args.base, "POST", "/decide", event)
+        got_status, got_body = answers[seq]
 
         problems: list[str] = []
         if got_status != want_status:
