@@ -395,13 +395,22 @@ has no value for the key, the feature has no value. A past event with no value f
 never counts.
 
 **"The current event also counts if it qualifies."** Some features explicitly include the
-current event (e.g. `f.agents_90m`, `f.cp_senders_30m`, `f.payers_60m`,
-`f.senders_15m`, `f.senders_to_cp_60m`, `f.card_max_120m`). Others explicitly do not
+current event (e.g. `f.agents_90m`, `f.cp_senders_30m`,
+`f.senders_15m`, `f.senders_to_cp_60m`, `f.card_max_120m`, `f.out_sum_30m_inc`). Others
+explicitly do not
 (e.g. `f.bills_20m`, `f.card_30m`, `f.card_cnt_5m`, `f.card_count_10m`, `f.card_txn_15m`,
 `f.cash_count_60m`, `f.cash_max_45m`, `f.cashouts_10m`, `f.cust_amt_60m`, `f.dev_big_60m`,
 `f.dev_fail_30m`, `f.dev_people_60m`, `f.devices_60m`, `f.failed_25m`, `f.failed_logins_{N}m`,
-`f.out_cnt_60m`, `f.out_count_{N}m`, `f.out_new_sum_90m`, `f.out_sum_30m_inc`,
+`f.out_cnt_60m`, `f.out_count_{N}m`, `f.out_new_sum_90m`, `f.payers_60m`,
 `f.out_sum_{N}m`, `f.small_card_10m`, `f.tr_max_60m`). **Follow the table literally.**
+Two rows here are the ones it is easiest to get wrong, and the PDF decides both:
+
+- `f.out_sum_30m_inc` says "The current event **also** counts if it qualifies"
+  (PDF p. 14), so it belongs in the first list, not the second.
+- `f.payers_60m` says "The current event **does not** count" (PDF p. 14), even
+  though its three near-identical siblings — `f.senders_15m`, `f.cp_senders_30m`
+  and `f.senders_to_cp_60m` — all say "also counts". It belongs in the second
+  list.
 
 **Missing vs zero.** Count-type features that find nothing are **0**. Max/last-type
 features that find nothing are **missing** (null) — `f.card_max_30m`, `f.card_max_120m`,
@@ -898,7 +907,7 @@ src/nightwatch/
 | Compiler mis-parses a rule | Ground-truth test against Night 0's two rules; a table of paraphrases per keyword; **fail loudly (422) rather than guess** |
 | Feature window off-by-one on the boundary | The window is **inclusive at both ends**: `ts ∈ [t−W, t]`. Unit-test with an event exactly on the boundary |
 | `f.failed_logins_45m` counts the *current* event? | Table says the current event does not count. Follow literally, per feature |
-| Feature "current event also counts" set | Only the features that explicitly say so: `f.agents_90m`, `f.cp_senders_30m`, `f.payers_60m`, `f.senders_15m`, `f.senders_to_cp_60m`, `f.card_max_120m` |
+| Feature "current event also counts" set | Only the features that explicitly say so: `f.agents_90m`, `f.cp_senders_30m`, `f.senders_15m`, `f.senders_to_cp_60m`, `f.card_max_120m`, `f.out_sum_30m_inc`. Note `f.payers_60m` does **not** — the PDF says "does not count" for that one |
 | Gap timeout blocks the loop | Per-session lock; wait **outside** the global path; other sessions unaffected |
 | Multi-worker state split | Single worker, in-memory — enforced in the systemd unit and the Dockerfile CMD |
 | Facts map contains an extra key | Extra keys are not graded, but a **missing** key is a lost check. Be exact about *which* features a rule reads |
