@@ -33,6 +33,14 @@
 #
 # Record it with a terminal that shows a decent font size. Every command is
 # echoed first, so the viewer can follow along.
+#
+# ONE WARNING, AND IT IS NOT OPTIONAL
+# ----------------------------------
+# Do not push to the repository while you are recording. Render rebuilds and
+# restarts the container on every push, and a restart wipes the in-memory
+# session store. The demo would then die half way through with
+# "UNKNOWN_SESSION" on the last two deliveries - which is the service being
+# restarted, not the service being wrong.
 set -uo pipefail
 
 BASE="${1:-https://night-watch-xhuy.onrender.com}"

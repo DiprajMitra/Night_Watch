@@ -333,6 +333,16 @@ Checklist before the evaluation window opens:
 - [ ] Auto-deploy is **off** — a redeploy restarts the process and loses every
       in-flight session
 
+> **Why auto-deploy must be off — this is not a theoretical risk.** Render
+> rebuilds and restarts the container on every push to the default branch. A
+> restart wipes the in-memory session store, so every night that was in flight
+> is lost mid-way: the seqs answered before the restart are fine, and the ones
+> after it come back `400 UNKNOWN_SESSION`. We hit exactly this during
+> development — a demo run lost its session half way through because a push
+> had triggered a rebuild. Turn auto-deploy off in the Render dashboard
+> (*Settings → Build & Deploy → Auto-Deploy: No*) and deploy deliberately, or
+> accept that every push costs you the live state.
+
 ---
 
 ## Running it

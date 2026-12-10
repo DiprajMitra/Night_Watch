@@ -218,6 +218,13 @@ segments and cut it in where the narration mentions the terminal.
 **Do not edit the script to make the output look better.** Every number in it
 comes from the deployed service, which is the point.
 
+**Do not push to GitHub while recording.** Render rebuilds and restarts the
+container on every push, and a restart wipes the in-memory session store. The
+demo would then die half way through with `UNKNOWN_SESSION` on the last two
+deliveries — that is the service restarting, not the service being wrong. If
+you see it, wait for the deploy to finish, run the script again, and record
+the clean take.
+
 ---
 
 ## Recording checklist
