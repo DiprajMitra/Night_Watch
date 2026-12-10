@@ -45,7 +45,16 @@ from fastapi import FastAPI, Request
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 
-from nightwatch.api.deps import client_key, dispatcher, in_flight, lifespan, rate_limiter
+from nightwatch.api.deps import (
+    client_key,
+    dispatcher,
+    enter_in_flight,
+    in_flight,
+    in_flight_count,
+    leave_in_flight,
+    lifespan,
+    rate_limiter,
+)
 from nightwatch.api.errors import (
     CompilationError,
     ConflictError,
@@ -107,6 +116,9 @@ class ConcurrencyLimitMiddleware:
     fast 503 beyond that". The check is non-blocking: the service refuses
     rather than queueing without limit, because a queue is just a slower way
     to run out of memory.
+
+    The limit is read from the settings at REQUEST time, not at start-up, so
+    the setting is what is actually enforced and a test can change it.
     """
 
     async def __call__(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
@@ -119,10 +131,14 @@ class ConcurrencyLimitMiddleware:
         Returns:
             The response.
         """
-        if in_flight.locked():
+        if in_flight_count() >= settings.max_concurrent_requests:
             return json_response({"error": "TOO_MANY_REQUESTS"}, status_code=503)
-        async with in_flight:
-            return await call_next(request)
+        enter_in_flight()
+        try:
+            async with in_flight:
+                return await call_next(request)
+        finally:
+            leave_in_flight()
 
 
 class RateLimitMiddleware:
@@ -146,6 +162,9 @@ class RateLimitMiddleware:
         """
         if request.url.path == "/health":
             return await call_next(request)
+        # The budget is read from the settings at REQUEST time, so the setting
+        # is what is actually enforced and a test can change it.
+        rate_limiter.set_limit(settings.rate_limit_per_minute)
         if not rate_limiter.allow(client_key(request)):
             logger.warning(
                 "rate limit exceeded",
@@ -170,8 +189,9 @@ def create_app() -> FastAPI:
         version="0.1.0",
         description="BYTE CITY / RUET CSE Fest 2K27 - Mission 01: the fraud rule engine.",
         lifespan=lifespan,
-        docs_url=None if settings.is_production else "/docs",
-        redoc_url=None if settings.is_production else "/redoc",
+        docs_url="/docs" if settings.docs_enabled else None,
+        redoc_url="/redoc" if settings.docs_enabled else None,
+        openapi_url="/openapi.json" if settings.docs_enabled else None,
     )
 
     application.add_exception_handler(NightWatchError, nightwatch_error_handler)

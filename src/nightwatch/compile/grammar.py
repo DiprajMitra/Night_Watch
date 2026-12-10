@@ -114,6 +114,35 @@ _LIST_TAIL_AND: Final = re.compile(r",\s*and\s+", re.IGNORECASE)
 #: The leading "and" of a list, after a colon.
 _LIST_LEAD_AND: Final = re.compile(r"^\s*and\s+", re.IGNORECASE)
 
+#: How deep a condition may nest before the compile fails.
+#:
+#: DESIGN.md section 18: "Recursion depth limit in the compiler. The parser
+#: recurses on nested ``all``/``any``/``not``. Untrusted text could blow the
+#: stack. Cap depth at ~20 and fail the compile (-> 422) if exceeded."
+#:
+#: The rule text comes from the grader, but the service is public, so the
+#: text is untrusted input: "hold it if any of these: all of these: any of
+#: these: ..." would otherwise recurse until the stack ran out. Failing the
+#: compile is the right answer - it is a 422, and a 422 costs one night.
+#:
+#: Twenty is far deeper than any rule the desk would write: the deepest
+#: condition in Night 0 nests three levels.
+MAX_CONDITION_DEPTH: Final = 20
+
+
+def _depth_limit() -> int:
+    """The configured depth limit.
+
+    The limit is read from the settings at PARSE time, not at import time, so
+    the setting is the one actually enforced and a test can change it.
+
+    Returns:
+        The maximum nesting depth.
+    """
+    from nightwatch.config import settings
+
+    return max(1, settings.max_rule_depth)
+
 
 def _clean(text: str) -> str:
     """Collapse whitespace and tidy the punctuation the desk uses.
@@ -350,7 +379,7 @@ def parse_condition(text: str) -> Condition:
     # inside the recursion would nest the placeholders and lose them.
     masked_text, masked = _mask_boundaries(body)
 
-    condition = _parse_clause_run(masked_text, masked)
+    condition = _parse_clause_run(masked_text, masked, depth=0)
     if condition is None:
         raise CompilationError(f"could not parse the condition: {text!r}")
     return condition
@@ -375,7 +404,7 @@ def _strip_leading_introducer(text: str) -> str:
     return stripped
 
 
-def _parse_clause_run(text: str, masked: list[str]) -> Condition | None:
+def _parse_clause_run(text: str, masked: list[str], depth: int) -> Condition | None:
     """Parse a run of clauses into a condition.
 
     The text reaching this function is already masked: the comparison words
@@ -385,10 +414,18 @@ def _parse_clause_run(text: str, masked: list[str]) -> Condition | None:
     Args:
         text: The clause run, already masked.
         masked: The masked boundary phrases, in order.
+        depth: How many levels of nesting this run is already inside.
 
     Returns:
         The condition, or None if the text holds no clause at all.
+
+    Raises:
+        CompilationError: If the condition nests deeper than
+            :data:`MAX_CONDITION_DEPTH`.
     """
+    if depth > _depth_limit():
+        raise CompilationError(f"the condition nests deeper than {_depth_limit()} levels")
+
     body = _clean(text)
     if not body:
         return None
@@ -401,7 +438,7 @@ def _parse_clause_run(text: str, masked: list[str]) -> Condition | None:
     not_match = _NOT_PATTERN.search(body)
     if not_match is not None:
         inner = body[not_match.end() :].strip()
-        child = _parse_clause_run(inner, masked)
+        child = _parse_clause_run(inner, masked, depth + 1)
         if child is None:
             raise CompilationError(f"the negation in {text!r} has no clause")
         return Not(child)
@@ -409,7 +446,7 @@ def _parse_clause_run(text: str, masked: list[str]) -> Condition | None:
     # An opener may introduce a group: "all of these: A, B and C".
     rest, connective = _strip_opener(body)
     if connective is not None:
-        children = _parse_pieces(_split_list_elements(rest), masked)
+        children = _parse_pieces(_split_list_elements(rest), masked, depth + 1)
         if not children:
             raise CompilationError(f"the group in {text!r} has no elements")
         return All(tuple(children)) if connective == "all" else Any_(tuple(children))
@@ -419,7 +456,7 @@ def _parse_clause_run(text: str, masked: list[str]) -> Condition | None:
     either = _EITHER.search(body)
     if either is not None and either.start() == 0:
         pieces = _split_top_level(body[either.end() :], _OR)
-        children = _parse_pieces(pieces, masked)
+        children = _parse_pieces(pieces, masked, depth + 1)
         if len(children) >= 2:
             return Any_(tuple(children))
 
@@ -428,7 +465,7 @@ def _parse_clause_run(text: str, masked: list[str]) -> Condition | None:
     both = _BOTH.search(body)
     if both is not None and both.start() == 0:
         pieces = _split_top_level(body[both.end() :], _AND)
-        children = _parse_pieces(pieces, masked)
+        children = _parse_pieces(pieces, masked, depth + 1)
         if len(children) >= 2:
             return All(tuple(children))
 
@@ -438,7 +475,7 @@ def _parse_clause_run(text: str, masked: list[str]) -> Condition | None:
     # shape Night 0's R-ATO-02 prints.
     pieces = _split_top_level(body, _AND)
     if len(pieces) >= 2:
-        children = _parse_pieces(pieces, masked)
+        children = _parse_pieces(pieces, masked, depth + 1)
         if len(children) >= 2:
             return All(tuple(children))
 
@@ -447,7 +484,7 @@ def _parse_clause_run(text: str, masked: list[str]) -> Condition | None:
     # reaches here, because its comparison word is masked.
     pieces = _split_top_level(body, _OR)
     if len(pieces) >= 2:
-        children = _parse_pieces(pieces, masked)
+        children = _parse_pieces(pieces, masked, depth + 1)
         if len(children) >= 2:
             return Any_(tuple(children))
 
@@ -457,19 +494,20 @@ def _parse_clause_run(text: str, masked: list[str]) -> Condition | None:
     return _parse_leaf(_unmask(body, masked))
 
 
-def _parse_pieces(pieces: list[str], masked: list[str]) -> list[Condition]:
+def _parse_pieces(pieces: list[str], masked: list[str], depth: int) -> list[Condition]:
     """Parse the sides of a disjunction or a conjunction.
 
     Args:
         pieces: The clause texts, already split.
         masked: The masked boundary phrases, in order.
+        depth: How many levels of nesting the sides are already inside.
 
     Returns:
         The conditions of the sides that parsed.
     """
     children: list[Condition] = []
     for piece in pieces:
-        child = _parse_clause_run(_strip_leading_conjunction(piece), masked)
+        child = _parse_clause_run(_strip_leading_conjunction(piece), masked, depth)
         if child is not None:
             children.append(child)
     return children
@@ -498,5 +536,6 @@ def _parse_leaf(text: str) -> Condition | None:
 
 
 __all__ = [
+    "MAX_CONDITION_DEPTH",
     "parse_condition",
 ]

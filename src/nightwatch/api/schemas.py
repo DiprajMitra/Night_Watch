@@ -683,15 +683,11 @@ def _parse_counterparty(block: dict[str, Any]) -> Counterparty:
             wrong type (INVALID_FIELD).
     """
     if "first_seen" not in block:
-        raise ValidationError(
-            "the field 'first_seen' is missing", code="MISSING_FIELD"
-        )
+        raise ValidationError("the field 'first_seen' is missing", code="MISSING_FIELD")
     first_seen = block["first_seen"]
     if first_seen is not None:
         if not _is_str(first_seen):
-            raise ValidationError(
-                "the field 'first_seen' is not a string", code="INVALID_FIELD"
-            )
+            raise ValidationError("the field 'first_seen' is not a string", code="INVALID_FIELD")
         from nightwatch.core.clock import parse_date
 
         try:
@@ -769,9 +765,7 @@ def _parse_config(block: dict[str, Any]) -> SessionConfig:
 
     capacity = _require_int(block, "hold_capacity_per_hour")
     if capacity < 0:
-        raise ValidationError(
-            "hold_capacity_per_hour must not be negative", code="INVALID_FIELD"
-        )
+        raise ValidationError("hold_capacity_per_hour must not be negative", code="INVALID_FIELD")
     gap_timeout = _require_int(block, "gap_timeout_ms")
     if gap_timeout < 0:
         raise ValidationError("gap_timeout_ms must not be negative", code="INVALID_FIELD")

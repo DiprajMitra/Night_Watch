@@ -25,13 +25,25 @@ services:
     ports:
       - "127.0.0.1:${APP_PORT}:8000"
     environment:
-      - LOG_LEVEL=INFO
+      - NIGHTWATCH_ENV=production
+      - NIGHTWATCH_WORKERS=1
       - NIGHTWATCH_SESSION_TTL_SECONDS=172800
+      - NIGHTWATCH_MAX_BODY_BYTES=262144
+      - NIGHTWATCH_MAX_CONCURRENT_REQUESTS=64
+      - NIGHTWATCH_RATE_LIMIT_PER_MINUTE=120
+      - NIGHTWATCH_MAX_SESSIONS=500
+      - NIGHTWATCH_MAX_RULE_DEPTH=20
+      - NIGHTWATCH_LOG_LEVEL=INFO
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=4).status==200 else 1)"]
       interval: 30s
       timeout: 5s
       retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 YAML
 
 echo "==> Starting container"

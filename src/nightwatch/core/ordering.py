@@ -215,8 +215,7 @@ def classify(state: SessionState, event: Event) -> Arrival:
                 # compile. Rule Language section 1.8: "The event still takes
                 # its seq's turn, and a duplicate of it also gets 422."
                 raise CompilationError(
-                    f"the ruleset of seq {seq} of session {state.session_id} "
-                    "did not compile",
+                    f"the ruleset of seq {seq} of session {state.session_id} did not compile",
                     code="COMPILATION_FAILED",
                 )
             # The payload was seen but the response is gone: the state is

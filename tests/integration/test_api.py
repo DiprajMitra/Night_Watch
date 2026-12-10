@@ -392,9 +392,7 @@ class TestErrors:
         assert state is not None
         assert state.ruleset_version == "R-1"
 
-    async def test_a_failed_rules_update_still_takes_its_seq_turn(
-        self, client: httpx.AsyncClient
-    ):
+    async def test_a_failed_rules_update_still_takes_its_seq_turn(self, client: httpx.AsyncClient):
         # Rule Language section 1.8: "The event still takes its seq's turn,
         # and a duplicate of it also gets 422."
         await self._start(client)

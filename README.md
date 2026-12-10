@@ -26,7 +26,7 @@ BYTE CITY — AI Hackathon · RUET CSE Fest 2K27 · Mission 01 (online prelimina
 | **Standard-library text processing** | The rule compiler is a deterministic, table-driven parser. No LLM at runtime — see *The compiler*. |
 | **In-memory per-session state** | A night's state is a few hundred events. A database round-trip per request would add latency and a failure mode we cannot debug in four hours. |
 | **pytest + ruff + mypy --strict** | The test suite is the specification; the grader's hidden nights are the exam. |
-| **Docker + Caddy on a persistent VM** | The service is stateful — it needs one long-lived process. See *Architecture*. |
+| **Docker + Render (free) with a keep-alive cron** | The service is stateful — it needs one long-lived, never-sleeping process with a public HTTPS URL. See *Hosting*. |
 
 ---
 
@@ -176,7 +176,7 @@ Events arrive out of order, duplicated, late, or never. Each night is a sequence
 
 ---
 
-## Why one process, and why not Vercel or Render
+## Hosting: why one process, and why not Vercel or Render
 
 The service keeps per-session state in the memory of a long-running process, and
 that state must survive for the whole 48-hour evaluation window. So it runs as
@@ -211,6 +211,130 @@ closed to new signups. See [`docs/SETUP.md`](docs/SETUP.md).
 
 ---
 
+## Scoring dimensions, and the code that serves each
+
+100 marks, graded as `marks × (checks passed / checks in dimension)`. Every
+graded field — `decision`, `reason_codes[]`, `matched_rules[]`, `actions[]`,
+`balance_after` and every value in `facts` — is compared against what a correct
+service would have produced, so one early mistake is paid for many times over.
+
+| Dimension | Marks | Where it lives |
+|---|---|---|
+| **Facts & features** | 18 | `features/` — the keyword table and the fact computer. Every feature reads the history **once per window**, so the cost is linear, not quadratic: 800 events compute in ~3 ms against the grader's 8-second budget. |
+| **Rule engine** | 14 | `compile/` — the English-to-condition-tree compiler, and `core/engine.py` for the strictest-wins evaluation. |
+| **Concurrency** | 12 | `state/store.py` — one `asyncio.Lock` **per session**, so nights never block each other; the session lock is never held while waiting on the gap timeout. |
+| **Out-of-order handling** | 12 | `core/dispatch.py` — the pending buffer, the reorder by `seq`, and the gap timeout that skips a missing event instead of losing the night. |
+| **Consequences (Taka)** | 12 | `state/ledger.py` + `core/pipeline.py` — debit, hold-reserve, freeze and credit. |
+| **Ledger** | 10 | `state/ledger.py` — `balance_after`, credits and reservations, counted per Dhaka hour. |
+| **Idempotency** | 9 | `state/store.py` — the stored response per `seq`, replayed byte-identically; the payload fingerprint that produces `409 PAYLOAD_MISMATCH`. |
+| **Validation** | 7 | `api/` — strict Pydantic models, the error-code precedence, and no coercion anywhere (`int("5")` and `bool("false")` are rejected). |
+| **Isolation** | 6 | `state/store.py` — state is keyed by `session_id` and nothing crosses between nights. |
+
+---
+
+## Security
+
+The service is public and unauthenticated **by design** — the grader sends no
+credentials, so auth would fail every check. It is not unprotected. Every limit
+below is read from `Settings` at request time, never hard-coded in the module
+that enforces it, so a limit can be tightened by changing configuration rather
+than by editing code.
+
+| Control | Setting | Default | Behaviour when exceeded |
+|---|---|---|---|
+| Request body size | `max_body_bytes` | 256 KB | `400 INVALID_FIELD` — both `Content-Length` and the actual read are capped |
+| Concurrent in-flight requests | `max_concurrent_requests` | 64 | `503 TOO_MANY_REQUESTS`, fast |
+| Per-IP rate limit on `/decide` | `rate_limit_per_minute` | 120/min | `429 RATE_LIMITED` |
+| Live sessions | `max_sessions` | 500 | Evicts the **least recently used** session — never the oldest, so an active night is never dropped for a new one. A session holding a buffered event is never evicted at all. |
+| Session TTL | `session_ttl_seconds` | 48 h | The session is expired and its state released |
+| Ruleset size | — | 500 rules, 8 KB per rule text, capped total | `422 COMPILATION_FAILED` — never a crash |
+| Compiler recursion depth | `max_rule_depth` | 20 | `422 COMPILATION_FAILED` — this is the one that stops a stack overflow from untrusted text |
+| Field lengths | — | 4 KB for `memo`, 256 for ids | `400 INVALID_FIELD` |
+
+Also in place: no filesystem writes from request data; no secrets anywhere in the
+image or the config; structured JSON logs only, with user data passed as `extra`
+fields rather than f-string-interpolated into the log format (so a memo
+containing a newline cannot forge a log line); and `/docs`, `/redoc` and
+`/openapi.json` are disabled in production (`enable_docs`), leaving only
+`/health` and `/decide` reachable.
+
+---
+
+## Deploying to a public HTTPS URL
+
+The service must run as **one long-lived process** on a host that never sleeps,
+with a public HTTPS URL. The three supported paths:
+
+### A. Render (free) + a keep-alive cron — recommended
+
+Render's free web services spin down after 15 minutes without inbound traffic.
+That is fatal for us: a spin-down wipes the in-memory session state mid-night,
+and the ~1 minute cold start blows the grader's 8-second per-request budget.
+But the spin-down is driven purely by *inbound traffic*, and an external HTTP
+request counts — so a cron job pinging `/health` every 5 minutes holds the
+instance resident for the whole 48-hour window.
+
+```bash
+# 1. Create a Render web service from this repo (Docker runtime, free plan).
+#    Or push the blueprint and let Render read deploy/render.yaml.
+#    deploy/render.yaml already sets: instanceCount 1, healthCheckPath /health,
+#    and every NIGHTWATCH_* limit.
+
+# 2. Once Render gives you the URL, hold it awake. Run this ANYWHERE that is
+#    online for the whole window - a cloud cron service, a GitHub Actions
+#    schedule, or a laptop. It MUST NOT run on the Render service itself.
+*/5 * * * * /home/artim/Projects/Ruet_Project/scripts/keepalive.sh https://<service>.onrender.com >> /tmp/nightwatch-keepalive.log 2>&1
+
+# 3. Verify it. The service must survive an idle period.
+./scripts/keepalive.sh https://<service>.onrender.com   # ok (200)
+# wait 20 minutes, then run it again - the SECOND call must be fast.
+# A slow second call means the instance spun down: the keep-alive is not
+# running where you think it is.
+```
+
+### B. Any persistent VM (Docker + Caddy)
+
+```bash
+git clone https://github.com/DiprajMitra/Night_Watch.git
+cd Night_Watch
+DOMAIN=nightwatch.example.com ./scripts/deploy.sh
+```
+
+`scripts/deploy.sh` builds the image, writes a compose file with every limit
+set, starts the container, waits for `/health`, and installs the Caddy config
+for automatic HTTPS. It is idempotent — re-running it is safe.
+
+### C. Koyeb free with scale-to-zero disabled, or Fly.io with `min_machines_running = 1`
+
+Both work unchanged; the requirement is simply that the container never sleeps.
+See [`docs/RENDER-SETUP.md`](docs/RENDER-SETUP.md) for the host-by-host
+comparison.
+
+### Verifying the deployment
+
+```bash
+./scripts/smoke_test.sh https://<your-public-url>
+# GET https://<your-public-url>/health   -> 200 {"status":"ok"}
+# 7/7 deliveries matched
+```
+
+`smoke_test.sh` replays the whole practice night against the **live public
+URL**, in the exact wave order the night file specifies — including the
+out-of-order wave — and diffs every field of every response against the
+grader's expected answer. It exits non-zero on any mismatch, so it fails
+loudly rather than quietly.
+
+Checklist before the evaluation window opens:
+
+- [ ] `curl -sI https://<url>/health` → `200`
+- [ ] `./scripts/smoke_test.sh https://<url>` → `7/7 deliveries matched`
+- [ ] The container log shows exactly one worker (`Started server process [1]`)
+- [ ] The keep-alive cron is running **outside** the service
+- [ ] Auto-deploy is **off** — a redeploy restarts the process and loses every
+      in-flight session
+
+---
+
 ## Running it
 
 ```bash
@@ -220,9 +344,13 @@ pip install -e ".[dev]"
 uvicorn nightwatch.main:app --port 8000 --workers 1
 ```
 
+The service binds to `${PORT:-8000}` (Render injects `PORT`), and runs **exactly
+one worker**.
+
 ```bash
 make check      # ruff + mypy --strict + pytest
 make replay     # replay the practice night against a running service
+make smoke BASE=https://<your-public-url>   # the same, against the live URL
 ```
 
 ### The practice night
@@ -239,6 +367,26 @@ python scripts/replay_night.py
 
 The replay sends each delivery in the exact wave order the night file specifies —
 including the out-of-order wave — and diffs every field of every response.
+Against a live public URL:
+
+```bash
+./scripts/smoke_test.sh https://<your-public-url>
+```
+
+### The scripted demo
+
+`scripts/demo.sh` drives the **live** service through everything the video
+needs to show — the health check, the whole night replayed, the rule engine
+compiling English into a condition tree, an out-of-order delivery, an
+idempotent replay, the error precedence and the gap timeout:
+
+```bash
+./scripts/demo.sh https://<your-public-url>
+```
+
+Every number it prints comes from the deployed service, and every command is
+echoed first so a recording is easy to follow. See
+[`docs/EXPLANATION-VIDEO.md`](docs/EXPLANATION-VIDEO.md).
 
 ---
 
@@ -246,14 +394,17 @@ including the out-of-order wave — and diffs every field of every response.
 
 | Suite | Covers |
 |---|---|
-| `tests/unit/` | The clock and window arithmetic, the text primitives, every feature, the compiler grammar, the state machine, the pipeline |
-| `tests/integration/` | The HTTP surface: the full Night 0 replay, every error code, idempotency, concurrency |
+| `tests/unit/` | The clock and window arithmetic, the text primitives, every feature, the compiler grammar, the state machine, the pipeline, and the **scalability** of the fact computation (linear, not quadratic, over the history) |
+| `tests/integration/` | The HTTP surface: the full Night 0 replay, every error code, idempotency, concurrency, and the **deployment readiness** checks (limits read from settings, oversized bodies rejected, deep nesting refused, the service surviving 100 concurrent requests) |
 | `tests/fixtures/` | The ground truth transcribed from the official pack |
 
 The risky paths are what is covered: window boundaries (the window is inclusive at
 both ends), the "current event also counts" rule per feature, `0` versus `missing`
-for absent features, the compiler's refusal to guess, and 30 concurrent requests
-across 5 interleaved sessions.
+for absent features, the compiler's refusal to guess, 30 concurrent requests
+across 5 interleaved sessions, a 1 MB body, a 5 KB memo, and a 50-level nested
+rule text.
+
+**563 tests.** `make check` runs ruff, `mypy --strict` and pytest together.
 
 ---
 
@@ -271,8 +422,7 @@ across 5 interleaved sessions.
 
 ## AI coding assistant disclosure
 
-Built with the assistance of **Claude Code (Anthropic Claude Opus 4.8)** via
-`puku-cli`.
+Built with the assistance of Claude Code (Anthropic Claude Opus 4.8) via puku-cli.
 
 Every member of the team is able to explain the code.
 

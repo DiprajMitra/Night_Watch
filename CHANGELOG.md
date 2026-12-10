@@ -161,6 +161,36 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   depends on the transport, a streamed rather than sent response, a
   keep-alive problem, a body read twice.
 
+### Added
+- Session cap (`Settings.max_sessions`, default 500). When the cap is reached a
+  new session evicts the LEAST RECENTLY USED one — never the oldest — so an
+  active night is never dropped in favour of a new one. A session holding a
+  buffered (out-of-order) event is never evicted at all.
+- Compiler recursion depth limit (`Settings.max_rule_depth`, default 20).
+  Deeper nesting raises `CompilationError` and answers `422
+  COMPILATION_FAILED` instead of exhausting the stack on untrusted rule text.
+- `Settings.enable_docs` (default true, off in production). `/docs`, `/redoc`
+  and `/openapi.json` are disabled when the service runs with
+  `NIGHTWATCH_ENV=production`, leaving only `/health` and `/decide`.
+- Deployment-readiness test suite
+  (`tests/integration/test_deploy_readiness.py`, 16 tests): 30 concurrent
+  requests across 5 interleaved sessions with no cross-session contamination
+  and no lost balance updates; a `/decide` call well under the 8-second budget;
+  a 1 MB body rejected; a 5 KB memo rejected; a 50-level nested rule text
+  answered with 422 rather than raising; 100 concurrent requests leaving the
+  service alive; and an assertion that every limit is READ from the settings
+  at request time rather than hard-coded in the enforcing module.
+- Scalability test suite (`tests/unit/test_performance.py`): the fact
+  computation is proven LINEAR over the history — 4× the history costs well
+  under 4× the time — and a full 400-event night computes in under a tenth of
+  the grader's 8-second budget.
+- `scripts/deploy.sh` and `deploy/docker-compose.yml` now write the full set of
+  `NIGHTWATCH_*` limits, including the session cap, the rule-depth limit and
+  the log level, so the deployed container and the local one enforce the same
+  controls.
+- `deploy/render.yaml` now sets `NIGHTWATCH_MAX_SESSIONS`, `NIGHTWATCH_MAX_RULE_DEPTH`
+  and `NIGHTWATCH_ENABLE_DOCS=false` alongside the limits it already set.
+
 ### Changed
 - `scripts/replay_night.py`: removed dead code in the wave-ordering helper and
   rebuilt it on a seq lookup, so it agrees with the fixture's delivery-order
@@ -189,7 +219,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   172800 (48 h), and every field is read by the code that enforces it.
 
 ### Notes
-- The service is stateful by design and therefore targets a persistent VM with a
-  single worker process, not a stateless serverless platform.
+- The service is stateful by design and therefore targets a host that never
+  sleeps, with a single worker process — not a stateless serverless platform.
+  The recommended free target is a Render free-tier container held awake by an
+  external keep-alive cron (`scripts/keepalive.sh`); a spin-down would wipe the
+  in-memory session state and the ~1-minute cold start would exceed the
+  grader's 8-second per-request budget.
+- The service is public and unauthenticated by design, because the grader sends
+  no credentials. It is hardened rather than protected: every limit is read
+  from `Settings` at request time — body size, concurrent requests, per-IP rate
+  limit, session cap and TTL, ruleset size, compiler depth and field lengths.
 - The compiler does not exist yet, so the test that compiles Night 0's rules against
   PDF section 1.7 is marked pending and is un-skipped in Prompt 3.

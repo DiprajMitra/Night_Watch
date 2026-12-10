@@ -54,6 +54,13 @@ DEFAULT_IDLE_TIMEOUT = timedelta(hours=2)
 #: How often the janitor runs.
 DEFAULT_SWEEP_INTERVAL = timedelta(minutes=5)
 
+#: The most sessions that may be live at once.
+#:
+#: DESIGN.md section 18: "Session cap - at most N live sessions (e.g. 500),
+#: evicting the least-recently-active". The cap bounds the memory an
+#: attacker can make the service allocate by creating sessions.
+DEFAULT_MAX_SESSIONS = 500
+
 
 @dataclass(slots=True)
 class _SessionEntry:
@@ -80,16 +87,23 @@ class SessionStore:
     Attributes:
         idle_timeout: How long a session may sit idle before the janitor
             evicts it.
+        max_sessions: The most sessions that may be live at once.
     """
 
-    def __init__(self, idle_timeout: timedelta = DEFAULT_IDLE_TIMEOUT) -> None:
+    def __init__(
+        self,
+        idle_timeout: timedelta = DEFAULT_IDLE_TIMEOUT,
+        max_sessions: int = DEFAULT_MAX_SESSIONS,
+    ) -> None:
         """Build an empty store.
 
         Args:
             idle_timeout: How long a session may sit idle before eviction.
+            max_sessions: The most sessions that may be live at once.
         """
         self._entries: dict[str, _SessionEntry] = {}
         self._idle_timeout = idle_timeout
+        self._max_sessions = max_sessions
 
     def __len__(self) -> int:
         """How many sessions the store holds.
@@ -127,12 +141,60 @@ class SessionStore:
         """
         entry = self._entries.get(session_id)
         if entry is None:
+            self._evict_for_new_session()
             entry = _SessionEntry(state=SessionState(session_id=session_id))
             self._entries[session_id] = entry
             logger.debug("session created", extra={"session_id": session_id})
         entry.last_seen_at = datetime.now(DHAKA_TZ)
         entry.state.last_seen_at = entry.last_seen_at
         return entry.state
+
+    def _evict_for_new_session(self) -> None:
+        """Make room for one more session, if the cap is reached.
+
+        DESIGN.md section 18: "Session cap - at most N live sessions (e.g.
+        500), evicting the least-recently-active. The grader creates some
+        number of nights. An attacker creating millions exhausts memory.
+        Evict LRU, not oldest: an active night must never be evicted for a
+        new one."
+
+        So the victim is the session whose ``last_seen_at`` is the OLDEST -
+        which is the least recently USED, not the least recently created. A
+        night that started first but is still being used has a recent
+        ``last_seen_at``, so it survives and the genuinely abandoned night is
+        the one that goes.
+
+        A session that still holds a buffered event is NEVER evicted: its
+        ``SESSION_END`` may be in flight, and dropping it would lose the
+        night. If every candidate holds one, nothing is evicted - the store
+        grows past the cap rather than corrupting a live night, because the
+        alternative is losing a night the grader is running.
+
+        Returns:
+            Nothing.
+        """
+        if len(self._entries) < self._max_sessions:
+            return
+
+        candidates = [
+            (entry.last_seen_at, session_id)
+            for session_id, entry in self._entries.items()
+            if not entry.state.pending
+        ]
+        if not candidates:
+            logger.warning(
+                "the session cap was reached but every session holds a buffered event",
+                extra={"live_sessions": len(self._entries)},
+            )
+            return
+
+        # The smallest ``last_seen_at`` is the least recently used one.
+        _, victim = min(candidates)
+        del self._entries[victim]
+        logger.info(
+            "session evicted to stay under the session cap",
+            extra={"session_id": victim, "max_sessions": self._max_sessions},
+        )
 
     def get(self, session_id: str) -> SessionState | None:
         """The state of a session, or None if there is no such session.
@@ -185,6 +247,7 @@ class SessionStore:
         """
         entry = self._entries.get(session_id)
         if entry is None:
+            self._evict_for_new_session()
             entry = _SessionEntry(state=SessionState(session_id=session_id))
             self._entries[session_id] = entry
         return entry.lock
@@ -254,6 +317,7 @@ store: Final = SessionStore()
 
 __all__ = [
     "DEFAULT_IDLE_TIMEOUT",
+    "DEFAULT_MAX_SESSIONS",
     "DEFAULT_SWEEP_INTERVAL",
     "SessionStore",
     "store",

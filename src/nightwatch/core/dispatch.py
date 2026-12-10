@@ -260,8 +260,7 @@ class NightDispatcher:
                     # The event's ruleset did not compile. It took its seq's
                     # turn, and it has no answer because it was never decided.
                     raise CompilationError(
-                        f"the ruleset of seq {event.seq} of session {session_id} "
-                        "did not compile",
+                        f"the ruleset of seq {event.seq} of session {session_id} did not compile",
                         code="COMPILATION_FAILED",
                     )
                 # The event was skipped before its turn. That cannot happen

@@ -18,6 +18,9 @@ Variable                     Field                Default
 ``NIGHTWATCH_PORT``          ``port``            ``8000``
 ``NIGHTWATCH_LOG_LEVEL``     ``log_level``       ``"INFO"``
 ``NIGHTWATCH_GAP_TIMEOUT_SECONDS``  ``gap_timeout_seconds``  unset
+``NIGHTWATCH_MAX_SESSIONS``  ``max_sessions``    ``500``
+``NIGHTWATCH_MAX_RULE_DEPTH``  ``max_rule_depth``  ``20``
+``NIGHTWATCH_ENABLE_DOCS``   ``enable_docs``     ``True``
 ===========================  ==================  ==========================
 
 Every one of these fields is READ by the code that enforces it. A setting
@@ -32,6 +35,9 @@ nobody reads is worse than no setting at all, because it looks configured:
 * ``rate_limit_per_minute`` is the per-client rate limit.
 * ``host`` and ``port`` are the bind address.
 * ``gap_timeout_seconds`` overrides the night's own ``gap_timeout_ms``.
+* ``max_sessions`` caps how many nights live at once.
+* ``max_rule_depth`` caps how deep a rule's condition may nest.
+* ``enable_docs`` switches the interactive API documentation on and off.
 
 The workers setting is the one hard rule. DESIGN.md section 10.1: the service
 runs as ONE long-lived process, because the session state lives in that
@@ -70,6 +76,22 @@ DEFAULT_MAX_CONCURRENT_REQUESTS: Final = 64
 #: The default per-client rate limit, in requests per minute.
 DEFAULT_RATE_LIMIT_PER_MINUTE: Final = 120
 
+#: The default cap on the number of live sessions.
+#:
+#: DESIGN.md section 18: "Session cap - at most N live sessions (e.g. 500),
+#: evicting the least-recently-active". The grader creates some number of
+#: nights; an attacker creating millions exhausts memory. The eviction is
+#: LRU, not oldest-first: an active night must never be evicted for a new
+#: one.
+DEFAULT_MAX_SESSIONS: Final = 500
+
+#: The default cap on how deep a rule's condition may nest.
+#:
+#: DESIGN.md section 18: "Recursion depth limit in the compiler ... Cap
+#: depth at ~20 and fail the compile (-> 422) if exceeded." The compiler
+#: parses untrusted text, so this is the control that stops a stack overflow.
+DEFAULT_MAX_RULE_DEPTH: Final = 20
+
 
 class Settings(BaseSettings):
     """The service's settings, read from the environment.
@@ -88,6 +110,11 @@ class Settings(BaseSettings):
         log_level: The root log level.
         gap_timeout_seconds: An override for the night's own
             ``gap_timeout_ms``. None means the night's own value is used.
+        max_sessions: The most sessions that may be live at once. Beyond it,
+            the least recently used session is evicted.
+        max_rule_depth: How deep a rule's condition may nest before the
+            compile fails.
+        enable_docs: Whether to serve the interactive API documentation.
     """
 
     model_config = SettingsConfigDict(
@@ -107,6 +134,9 @@ class Settings(BaseSettings):
     port: int = 8000
     log_level: str = "INFO"
     gap_timeout_seconds: float | None = None
+    max_sessions: int = DEFAULT_MAX_SESSIONS
+    max_rule_depth: int = DEFAULT_MAX_RULE_DEPTH
+    enable_docs: bool = True
 
     @field_validator("workers")
     @classmethod
@@ -161,6 +191,19 @@ class Settings(BaseSettings):
         return self.env.lower() in {"production", "prod"}
 
     @property
+    def docs_enabled(self) -> bool:
+        """Whether the interactive API documentation is served.
+
+        DESIGN.md section 18: "No debug endpoints in production - ``/docs``
+        and ``/redoc`` expose the schema." So the documentation is off in
+        production unless it is explicitly turned on.
+
+        Returns:
+            True when ``/docs`` should be served.
+        """
+        return self.enable_docs and not self.is_production
+
+    @property
     def log_level_value(self) -> int:
         """The root log level, as a :mod:`logging` constant.
 
@@ -211,10 +254,31 @@ def configure_logging() -> None:
             for key, value in getattr(record, "__dict__", {}).items():
                 if key.startswith("_") or key in payload:
                     continue
-                if key in {"args", "asctime", "created", "exc_info", "exc_text", "filename",
-                           "funcName", "levelname", "levelno", "lineno", "module", "msecs",
-                           "message", "msg", "name", "pathname", "process", "processName",
-                           "relativeCreated", "stack_info", "thread", "threadName", "taskName"}:
+                if key in {
+                    "args",
+                    "asctime",
+                    "created",
+                    "exc_info",
+                    "exc_text",
+                    "filename",
+                    "funcName",
+                    "levelname",
+                    "levelno",
+                    "lineno",
+                    "module",
+                    "msecs",
+                    "message",
+                    "msg",
+                    "name",
+                    "pathname",
+                    "process",
+                    "processName",
+                    "relativeCreated",
+                    "stack_info",
+                    "thread",
+                    "threadName",
+                    "taskName",
+                }:
                     continue
                 payload[key] = value
             if record.exc_info is not None:
@@ -232,6 +296,8 @@ def configure_logging() -> None:
 __all__ = [
     "DEFAULT_MAX_BODY_BYTES",
     "DEFAULT_MAX_CONCURRENT_REQUESTS",
+    "DEFAULT_MAX_RULE_DEPTH",
+    "DEFAULT_MAX_SESSIONS",
     "DEFAULT_RATE_LIMIT_PER_MINUTE",
     "DEFAULT_SESSION_TTL_SECONDS",
     "ENV_PREFIX",

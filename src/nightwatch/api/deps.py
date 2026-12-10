@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import threading
 import time
 from collections import deque
 from collections.abc import AsyncIterator
@@ -52,7 +53,8 @@ logger = logging.getLogger(__name__)
 #: memory (DESIGN.md section 10.1), so the dispatcher is built once, here,
 #: and every request uses it.
 dispatcher: NightDispatcher = NightDispatcher(
-    SessionStore(), gap_timeout_seconds=settings.gap_timeout_seconds
+    SessionStore(max_sessions=settings.max_sessions),
+    gap_timeout_seconds=settings.gap_timeout_seconds,
 )
 
 
@@ -100,6 +102,17 @@ class _RateLimiter:
         window.append(now)
         return True
 
+    def set_limit(self, limit: int) -> None:
+        """Set the budget, from the settings, at request time.
+
+        The limiter's own ``limit`` is read when the request is allowed, so
+        the setting is what is actually enforced and a test can change it.
+
+        Args:
+            limit: The new budget, in requests per window.
+        """
+        self.limit = limit
+
     def forget(self, key: str) -> None:
         """Forget a client's budget.
 
@@ -114,6 +127,52 @@ rate_limiter: _RateLimiter = _RateLimiter(limit=settings.rate_limit_per_minute)
 
 #: The semaphore that caps the requests in flight.
 in_flight: asyncio.Semaphore = asyncio.Semaphore(settings.max_concurrent_requests)
+
+#: The lock that guards the in-flight counter.
+#:
+#: The counter is read by the middleware to decide whether a request may
+#: start, and incremented and decremented around the request's life. The
+#: counter lives outside the semaphore because the semaphore's capacity is
+#: fixed at start-up, while the CAP is read from the settings at request
+#: time - a test that lowers ``max_concurrent_requests`` must see the lower
+#: cap take effect.
+_in_flight_lock = threading.Lock()
+
+#: How many requests are in flight RIGHT NOW.
+_in_flight_count = 0
+
+
+def in_flight_count() -> int:
+    """How many requests are in flight right now.
+
+    Returns:
+        The number of requests currently being served.
+    """
+    global _in_flight_count
+    with _in_flight_lock:
+        return _in_flight_count
+
+
+def enter_in_flight() -> None:
+    """Count one more request as in flight.
+
+    Returns:
+        Nothing.
+    """
+    global _in_flight_count
+    with _in_flight_lock:
+        _in_flight_count += 1
+
+
+def leave_in_flight() -> None:
+    """Count one fewer request as in flight.
+
+    Returns:
+        Nothing.
+    """
+    global _in_flight_count
+    with _in_flight_lock:
+        _in_flight_count -= 1
 
 
 def client_key(request: Request) -> str:
@@ -208,7 +267,10 @@ __all__ = [
     "build_settings",
     "client_key",
     "dispatcher",
+    "enter_in_flight",
     "in_flight",
+    "in_flight_count",
+    "leave_in_flight",
     "lifespan",
     "rate_limiter",
     "start_janitor",

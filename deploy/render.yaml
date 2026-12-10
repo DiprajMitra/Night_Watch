@@ -55,6 +55,14 @@ services:
         value: "64"
       - key: NIGHTWATCH_RATE_LIMIT_PER_MINUTE
         value: "120"
+      - key: NIGHTWATCH_MAX_SESSIONS
+        value: "500"
+      - key: NIGHTWATCH_MAX_RULE_DEPTH
+        value: "20"
+      - key: NIGHTWATCH_ENABLE_DOCS
+        value: "false"
+      - key: NIGHTWATCH_LOG_LEVEL
+        value: INFO
 
     # Never enable auto-deploy on main after the 10:00 PM deadline.
     # A redeploy restarts the process and loses every in-flight session.

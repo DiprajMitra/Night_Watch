@@ -20,6 +20,39 @@ code — that is an explicit rule.
 
 ---
 
+## Take plan — do this, it is the difference between a take and a usable video
+
+Each segment is recorded **twice**, back to back, before moving on. Segment A
+records first, then B, then both record their second take. Then the pieces are
+cut together in the order above.
+
+| Take | Segments | Notes |
+|---|---|---|
+| Take 1 | A: 1, 3, 5 · B: 2, 4 | Read it once, plainly. Do not worry about mistakes. |
+| Take 2 | A: 1, 3, 5 · B: 2, 4 | The good one. After the first pass you know the words; now slow down and hit the hard sentences exactly. |
+
+**Which take to keep, per segment:**
+
+* **Segments 1 and 5 (A)** — keep Take 2 if it is under 5 % longer; a slightly
+  tighter Take 1 is fine.
+* **Segment 2 (B)** — keep Take 1. It is the most diagrammatic segment, and the
+  first time the words come out they are usually cleaner.
+* **Segment 3 (A, the compiler)** — this is the segment the judges actually
+  score. Take the one where you show the two English wordings side by side
+  *and* the identical compiled JSON. If only one take has that on screen, keep
+  that one even if the audio is rougher.
+* **Segment 4 (B)** — keep the one where the terminal shows `7/7 deliveries
+  matched`.
+
+**Never re-record a segment for a minor stumble.** A clean 4-minute video with
+one "um" beats a perfect 7-minute one. The clock is the constraint.
+
+**Time check while recording:** if you are past 1:30 at the end of segment 2, or
+past 2:45 at the end of segment 3, cut a sentence from the next segment. Do not
+cut segments — segment 3 is the one that earns the tie-break.
+
+---
+
 ## 1. The problem (A)
 
 > "It's 10 PM in Byte City, and the bank's risk desk is rewriting its fraud rules
@@ -45,14 +78,20 @@ code — that is an explicit rule.
 >
 > `state/` owns the mutable per-session state: the pending buffer for out-of-order
 > events, the stored responses for replay, and the ledger. Each session has its own
-> lock, so nights never block each other.
+> `asyncio.Lock`, so nights never block each other — and the lock is never held
+> while we're waiting on a gap, so a late event can wake the waiter.
 >
 > `core/pipeline.py` is the decision pipeline: money in, frozen account, insufficient
 > funds, rule engine, hold capacity, freeze action, apply and store.
 >
 > `features/` and `compile/` are **pure functions over plain data** — no I/O, no
 > framework. That's what lets us test every rule and every feature without a
-> running server, which matters when we have four hours and a hidden test set."
+> running server, which matters when we have four hours and a hidden test set.
+>
+> One more decision worth stating: because the state lives in the memory of one
+> process, we run exactly **one** worker. Two workers would split the nights
+> across two memories, and every night taking more than one request would
+> diverge."
 
 **B-roll:** the architecture diagram in the README.
 
@@ -79,7 +118,14 @@ code — that is an explicit rule.
 > arithmetic is brutal. A 422 costs one night. A wrong guess produces a wrong
 > decision, which produces the wrong Taka, which moves the ledger, which changes the
 > features, which changes every later answer in that night. One guess can cost
-> everything."
+> everything.
+>
+> The tricky bit inside the grammar is telling a **disjunction from a boundary**.
+> 'The amount is 50000 Taka **or more**' is a comparison. 'The amount is 50000 Taka
+> **or** the account has already sent 1 or more payments' is a disjunction. They
+> differ only in whether the 'or' is followed by a complete clause or a comparison
+> word — so we mask 'or more' and 'or less' before we split, and we split only at
+> depth zero."
 
 **B-roll:** the two English wordings side by side with the compiled JSON; the
 ground-truth test.
@@ -106,10 +152,14 @@ ground-truth test.
 > is always credited, even into a frozen account.
 >
 > Freezes last for the rest of the night and can't be undone. Hold capacity is
-> counted per Dhaka hour and never comes back within that hour."
+> counted per Dhaka hour and never comes back within that hour.
+>
+> And when several rules match at once, the **strictest** decision wins — decline
+> beats hold beats approve — and only the reasons belonging to the winning decision
+> are reported. `matched_rules` still lists every rule that matched."
 
-**B-roll:** the replay script output; the Night 0 expected response showing
-`balance_after: 65000` from an 80000 balance with a 15000 hold.
+**B-roll:** the replay script output showing `7/7 deliveries matched`; the Night 0
+expected response showing the balance after a hold.
 
 ---
 
@@ -135,6 +185,41 @@ ground-truth test.
 
 ---
 
+## The scripted demo — `scripts/demo.sh`
+
+The segments above are for the spoken explanation. For the **terminal footage**,
+there is a script that drives the live service end to end, so every number on
+screen is real and every take is identical:
+
+```bash
+./scripts/demo.sh https://night-watch-xhuy.onrender.com
+```
+
+It walks the service in seven sections, each one announced in the terminal:
+
+| Section | What it shows |
+|---|---|
+| 0 | The health check |
+| A | The whole practice night replayed against the **live** URL — `7/7 deliveries matched` |
+| B | The rule engine: the English text, and the condition tree the compiler produced for it |
+| C | Out-of-order delivery — seq 4 before seq 3, then the same night in order, side by side |
+| D | Idempotency — the same event twice, the second answer byte-identical |
+| E | A duplicate whose `received_at` differs — still a duplicate |
+| F | The error precedence, one line each |
+| G | The gap timeout — a missing seq is skipped, and a late copy comes back `STALE_SEQ` |
+
+Every command is echoed before it runs, so the viewer can follow along. Each
+run uses a fresh session id, so it can be repeated as many times as needed.
+
+**Recording it:** use a terminal with a large font, hide the editor, and let the
+script run. About 90 seconds of output. Record it separately from the spoken
+segments and cut it in where the narration mentions the terminal.
+
+**Do not edit the script to make the output look better.** Every number in it
+comes from the deployed service, which is the point.
+
+---
+
 ## Recording checklist
 
 - [ ] Quiet room, phone or mic close, notifications off
@@ -153,3 +238,15 @@ ground-truth test.
 2. `problem_set/Night_Watch_Night_0.json` — the two rule texts
 3. `tests/fixtures/night0.py` — the compiled ground truth
 4. A terminal with `python scripts/replay_night.py` showing `7/7 deliveries matched`
+
+## Where the video goes
+
+The repository: https://github.com/DiprajMitra/Night_Watch.git
+
+The video itself is hosted separately (YouTube Unlisted, or Google Drive with
+"Anyone with the link"). Put the link in the README under
+`docs/EXPLANATION-VIDEO.md`, and put the link in the submission form.
+
+**Do not put the video link in a public repo until after the deadline** — but
+the video itself must be uploaded and verified before the deadline, because the
+tie-break is worth 0 if the link does not work.
