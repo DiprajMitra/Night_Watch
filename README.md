@@ -152,7 +152,7 @@ Events arrive out of order, duplicated, late, or never. Each night is a sequence
 
 ---
 
-## Why one process, and why not Vercel
+## Why one process, and why not Vercel or Render
 
 The service keeps per-session state in the memory of a long-running process, and
 that state must survive for the whole 48-hour evaluation window. So it runs as
@@ -166,9 +166,17 @@ requests) and does not keep instances warm, which threatens the 90-second health
 readiness window. Deploying a Docker container to Vercel does not help — the
 Container runtime runs it as a Vercel Function with the same stateless model.
 
-**The service therefore runs on a persistent VM** (Oracle Cloud Always Free,
-Fly.io with `min_machines_running = 1`, Render, or a Raspberry Pi), with Caddy in
-front providing a permanent Let's Encrypt HTTPS certificate. See
+**Render's free tier is disqualified for the same underlying reason.** A free
+Render service spins down after 15 minutes without inbound traffic and takes
+about a minute to start again. The spin-down wipes in-memory session state
+mid-night, and the cold start exceeds the grader's 8-second per-request budget.
+Render does hand out a free `onrender.com` hostname, so no custom domain is
+needed there — but the sleep behaviour makes it unsafe for this service.
+
+**The service therefore runs on a persistent VM** (Oracle Cloud Always Free is
+the recommended free target; Fly.io with `min_machines_running = 1`, a paid
+Render plan, or a Raspberry Pi also work), with Caddy in front providing a
+permanent Let's Encrypt HTTPS certificate. See
 [`docs/SETUP.md`](docs/SETUP.md).
 
 ---

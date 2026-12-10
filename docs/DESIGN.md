@@ -700,25 +700,48 @@ SessionState:
 ### 10.1 The hosting constraint that shapes the architecture
 
 The service **must** run as a long-lived process with state that survives between
-requests. It cannot be a stateless serverless function.
+requests. It cannot be a stateless serverless function, and it cannot be a service
+that sleeps.
 
-**Why this is settled (verified against Vercel's published limits, Dec 2026):**
+**Why this is settled (verified against each provider's published limits, Dec 2026):**
 
-| Constraint | Our requirement | Verdict |
+| Host | Spin-down behaviour | Verdict |
 |---|---|---|
-| Serverless memory does not survive between invocations | Per-session state must persist for the whole 48-hour window | **Fatal** |
-| Hobby plan caps at 10 concurrent executions | Grader runs several nights at once, bursts of ~30 requests | **Fatal** |
-| Hobby instances are not kept warm (cold starts) | 90 s health readiness, 8 s per-request budget | **Risky** |
-| Deploying a Docker container to Vercel runs it as a Vercel Function (Container runtime is beta) | Same stateless/hibernation model | **Does not help** |
+| **Vercel serverless** | Stateless — process memory does not survive between invocations. Hobby caps at **10 concurrent executions**; grader runs several nights at once with bursts of ~30. Instances not kept warm. | **No** |
+| **Vercel + Docker** | Container runtime is beta and runs as a Vercel Function — same stateless model. | **No** |
+| **Render (free)** | Spins down after **15 minutes without inbound traffic**; wake takes **~1 minute**. 750 instance-hours/month per workspace. | **No — see below** |
+| **Fly.io (free)** | Free tier now only grants a 7-day trial / $1 credit for new orgs; always-on VMs start ~$2.19/mo. | **Not free** |
+| **A persistent VM** | Always on, in-memory state intact. | **Yes** |
 
-So: **a persistent VM with a public HTTPS URL.** Concretely, one of:
+**Why Render is specifically disqualified**, even though it is otherwise a good host:
 
-* **Oracle Cloud Always Free** — Ampere A1 `VM.Standard.A1.Flex`, 2 OCPU / 12 GB RAM.
-  The most generous always-free tier available, and it is a *real VM* that stays up.
-  Deploy the Docker image and put Caddy in front for automatic HTTPS (Caddy gets a
-  Let's Encrypt cert for free and renews it).
-* **Any always-on container platform** with a real instance (Fly.io with
-  `min_machines_running = 1`, Render, Railway, DigitalOcean, a Raspberry Pi at home).
+1. **The 15-minute idle spin-down destroys in-memory session state.** The service
+   keeps per-session state — balances, hold reservations, freezes, event history —
+   in process memory. When Render stops the instance, that state is gone. If a
+   session is mid-night when the instance stops, every subsequent event for that
+   night is answered from an empty ledger: wrong balances, wrong decisions, wrong
+   features. The scoring is *graded against our own night*, so one truncated night
+   does not just lose that night — it cascades.
+2. **The ~1 minute cold start exceeds the 8-second per-request budget.** The first
+   request after an idle period would time out, and *"Timeout. Every check on that
+   event fails, and the event has no effect on your money."*
+3. **There is no way to keep it warm for free.** The supported way to avoid the
+   spin-down is a paid instance.
+
+> **Unless you can guarantee continuous traffic, Render's free tier is not safe for
+> this service.** If you do use it anyway, you must add an external state store
+> (see §10.2) — which costs you the 8-second budget and a lot of build time you do
+> not have.
+
+**The target: a persistent VM.**
+
+| Option | Cost | Notes |
+|---|---|---|
+| **Oracle Cloud Always Free** — Ampere A1 `VM.Standard.A1.Flex`, 2 OCPU / 12 GB | Free, forever | Best free option. A real VM. Signup needs a card; Always Free resources are not charged. |
+| **Fly.io** | ~$2.19/mo | A real machine, not a function. Set `min_machines_running = 1`. |
+| **Render (paid Starter)** | $7/mo | Always on, no spin-down. |
+| **DigitalOcean / Hetzner** | ~$4/mo | Most predictable. |
+| **A Raspberry Pi at home** | Hardware cost | Needs port forwarding and a stable IP. |
 
 **The architectural consequence:** session state lives in the **process memory of a
 single long-running server**. Therefore:
@@ -727,8 +750,8 @@ single long-running server**. Therefore:
   sessions would be split across four separate memories and every multi-request night
   would diverge.
 * **A restart loses every in-flight session.** Mitigated by (a) deploying once and not
-  touching it, (b) `restart: unless-stopped` on the service unit, and (c) a supervisor
-  that restarts the process on crash. A night that is in progress during a crash is
+  touching it, (b) `restart: always` on the service unit, and (c) a supervisor that
+  restarts the process on crash. A night that is in progress during a crash is
   lost — that is why the "no redeploys after 10:00 PM" rule matters operationally.
 * **No external database.** A Redis/Postgres round-trip per request would add latency
   and a failure mode we cannot debug in the remaining hours. The state is small (a few
@@ -736,13 +759,31 @@ single long-running server**. Therefore:
 * **Do not put the service behind a serverless adapter.** No Vercel functions, no
   Cloudflare Workers, no Lambda — all lose in-process state between requests.
 
-**If the team has no VM available and cannot get one in time**, the fallback that still
-satisfies the contract is a **Fly.io machine with `min_machines_running = 1`** (a real
-VM, not a function) — but confirm the machine does not scale to zero, because a
-scaled-to-zero machine loses all session state on wake.
+### 10.2 The fallback, if only a sleeping host is available
 
-**Do not use Vercel for this service.** It is a fine place to host the README and the
-demo video, but `/decide` must never live there.
+If Render free is genuinely the only option, the service **must not** keep state in
+process memory. The minimum viable change:
+
+* Keep the session store in an **external, always-available store**. Options, in
+  order of preference for the time available:
+  1. **Render Postgres** (free, 30 days) — but 30 days expires and the evaluation
+     window is 48 hours, so it just barely fits. Risky.
+  2. **Upstash Redis** (free tier, serverless, no sleep) — the natural fit. A single
+     `GET`/`SET` per request, plus a `HSET` for the ledger.
+  3. **A KV store on the platform** (Fly volumes are not free and do not survive
+     scale-to-zero).
+
+* **Every state transition must be atomic.** Use a Redis `MULTI`/`EXEC` or a Lua
+  script so that "apply the money effect and store the response" is one operation.
+  A partial write loses the night.
+* **The gap-timeout wait becomes a distributed wait.** A sleeping instance cannot
+  hold a lock for 1.5 seconds and expect to still be alive when it wakes.
+
+This fallback roughly triples the complexity of the state layer and risks the
+concurrency and idempotency dimensions (26 of the 100 marks). **Spend the time
+getting a VM instead.** If you must use Render, do it — but understand that you are
+trading a certain loss of the concurrency, idempotency and stateful dimensions for
+a free tier.
 
 ---
 
@@ -902,3 +943,103 @@ explain. The code should read like a real service, not a script.
 * Every commit passes CI (lint + types + tests).
 * A `CHANGELOG.md` that reads like one.
 * `LICENSE` — MIT, with the team name and the year.
+
+---
+
+## 18. Security
+
+The service is public and unauthenticated by design — the grader calls it with no
+credentials, and adding auth would break every check. But "unauthenticated" is not
+"unhardened". These are cheap and must be done.
+
+**What the threat model actually is:** anyone on the internet can POST arbitrary
+events to `/decide` and make the service allocate memory, spin CPU, and corrupt its
+own state. The grader's traffic is legitimate; the rest is not distinguished by
+anything except *shape*.
+
+**Controls to implement**
+
+| Control | Why |
+|---|---|
+| **Request body size cap** (e.g. 256 KB — a middleware checks `Content-Length` and caps the read) | An unbounded body is a trivial memory-exhaustion vector. Real bodies are a few KB. |
+| **Max concurrent in-flight requests** (e.g. 64) with a fast 503 beyond that | The grader bursts ~30. Unbounded concurrency is a DoS vector. |
+| **Per-IP rate limit** on `/decide` (e.g. 120 req/min — generous enough for the grader's bursts) | The grader sends several nights at once from one IP. A burst of 30 must not be throttled; a flood must be. |
+| **Session cap** — at most N live sessions (e.g. 500), evicting the least-recently-active | The grader creates some number of nights. An attacker creating millions exhausts memory. Evict LRU, not oldest: an active night must never be evicted for a new one. |
+| **Session TTL** — drop sessions idle beyond the evaluation window | Bounds memory growth. Must be generous (24–48 h) so a legitimate night is never evicted mid-flight. |
+| **Ruleset size limits** — cap the number of rules (e.g. 500), each rule's `text` length (e.g. 8 KB), and the total ruleset size | The compiler parses untrusted text. A pathological rule could cause deep recursion or quadratic parsing. |
+| **Recursion depth limit in the compiler** | The parser recurses on nested `all`/`any`/`not`. Untrusted text could blow the stack. Cap depth at ~20 and fail the compile (→ 422) if exceeded. |
+| **Event-field length caps** | A single `memo` of 10 MB is legal JSON. Cap string lengths (e.g. 4 KB for `memo`, 256 for ids); reject longer as `INVALID_FIELD`. |
+| **Strict validation, no coercion** | Never `int(x)` on a string, never `bool("false")`. The PDF requires strict types — booleans are not numbers. Coercion is both a correctness bug and an injection surface. |
+| **No secrets, ever** | No API keys, database URLs or tokens in the repo, the image, or the logs. The service needs none. |
+| **No filesystem writes from request data** | The only writable path is the log. `memo` and `name` must never reach a path, a log format string, or a shell. |
+| **Structured logs, no injection** | `structlog` with JSON output. Never build a log line by f-string-concatenating user data into a format string. |
+| **Non-root container** | The Dockerfile runs as a non-root user. No `privileged`, no `cap_add`, never mount the Docker socket. |
+| **Only ports 80/443 open** | The app listens on 8000 but binds to `127.0.0.1`; Caddy is the only public surface. |
+| **Bounded log output** | Rotation is set in the compose file. An attacker must not be able to fill the disk and take the service down — that would zero the score. |
+| **No debug endpoints in production** | `/docs` and `/redoc` expose the schema. Disable them behind a setting. |
+
+**Explicitly not doing** (and why it is fine):
+
+* **No API key / auth on `/decide`.** The grader sends no credentials. Auth would
+  make every check fail.
+* **No per-session random tokens.** Same reason — it would change the wire contract.
+* **No WAF or CDN.** Caddy plus the controls above are enough for a 48-hour window
+  against a non-adversarial grader.
+
+**The realistic threat in this competition** is not a targeted attack; it is an
+accident — a malformed rule text, a huge payload, a client that disconnects
+mid-request. The controls above mostly protect against that, which is why they are
+worth the twenty minutes.
+
+---
+
+## 19. Plan quality — is this ready for a high score?
+
+**What is solid**
+
+* The contract is resolved from the official pack, not guessed. Every ambiguity
+  (error-code precedence, `STALE_SEQ` vs idempotent replay, the gap-timeout skip,
+  whether a `stop: false` rule changes the outcome, the exact "current event also
+  counts" feature set) is documented with its rationale.
+* The compiler has executable ground truth: the Rule Language PDF prints the
+  compiled form of Night 0's two rules, transcribed in `tests/fixtures/night0.py`.
+  The R-1 and R-2 wordings of the same rule must compile to an identical tree —
+  the sharpest test available.
+* The `facts` map semantics are pinned: only what enabled rules read, `0` vs `null`
+  distinguished, verified against Night 0 seq 6.
+* The deployment target is correct, and the failure mode of the wrong one
+  (serverless / sleeping host) is understood before it costs a night.
+
+**Where the score is actually at risk**
+
+| Risk | Weight | Mitigation in the plan |
+|---|---|---|
+| The compiler mis-parses a rule the hidden nights use | 14 + 12, and cascades | Fail loudly rather than guess; exhaustive alias table; the PDF's Meaning column as canonical phrasing |
+| The compiler *cannot* parse a valid rule → 422 → the night has no rules | Same | A 422 still yields the ruleset default for every event — better than a wrong tree |
+| A feature's window or "current event counts" semantics is off by one | 18, and cascades | Feature metadata derived mechanically from the PDF table; boundary tests |
+| The gap-timeout design mishandles a skipped seq | 12 + 12 | Buffered reorder with a per-session event, skip-on-timeout, STALE_SEQ for a late arrival |
+| Hold capacity / freeze / verdict semantics are subtly wrong | 12 + 10 | Explicit unit tests for each |
+| Hosting spins down or splits state | Everything | Persistent VM, one worker, verified with a two-request live test before submitting |
+| Running out of time before the compiler is done | Everything | The prompt order puts the compiler third; the appendix says to cut deployment before the compiler |
+
+**What would improve the score further, in priority order**
+
+1. **A compiler differential fuzzer.** Generate rule texts from the keyword table
+   (permuting the phrasings the desk uses), compile them, and check the tree against
+   an independently built expectation. Highest leverage: the compiler is where the
+   points are, and a fuzzer finds gaps a human misses.
+2. **A paraphrase corpus.** Write down every phrasing of every keyword the desk might
+   use, from §1.7 of the Rule Language PDF, and unit-test the resolver against all.
+3. **A "second opinion" compile mode.** Compile the same text two ways (strict and
+   lenient) and fail the compile if they disagree. Catches ambiguity in the text.
+4. **Replay the practice night in every delivery permutation** — not just the given
+   wave order — and assert the answers are identical. Cheap, and it targets the
+   out-of-order dimension directly.
+
+**Honest assessment.** The plan is thorough and the design decisions are the right
+ones. The realistic outcome depends almost entirely on execution: the compiler is
+where the points are, and it is the part most likely to have gaps the hidden nights
+expose. If time runs short, protect the compiler and the features — a night that
+returns the ruleset default (because of a 422) still earns its validation, isolation
+and part of its rule-engine marks, whereas a night with a *wrong* tree earns almost
+nothing and cascades.

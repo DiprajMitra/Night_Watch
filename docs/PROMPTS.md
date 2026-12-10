@@ -3,6 +3,26 @@
 Seven prompts, run in order. Each one is self-contained: paste it into puku-cli with
 Opus 4.8 as the model, from the repo root.
 
+## How to start (right now)
+
+1. **Open the repo root:** `cd /home/artim/Projects/Ruet_Project`
+2. **Create the private GitHub repo** — <https://github.com/DiprajMitra/Night_Watch>
+   → **+ → New repository** → name `Night_Watch` → **private** → do NOT tick
+   "Add a README" (you have one). Do this **first**, because the rulebook requires a
+   repo "created after 6:00 PM", and it takes two minutes.
+3. **Paste Prompt 0** (below) into puku-cli. Wait for it to finish and commit.
+4. **Paste Prompt 1**, then 2, 3, 4, 5, 6 — one at a time, in order. After each,
+   confirm the four checks pass and a commit landed.
+5. **After Prompt 6**, deploy, run the smoke test against the live URL, record the
+   video, submit.
+
+Do **not** paste all seven at once. The prompts depend on each other's output, and
+running them concurrently will produce a mess of half-written modules.
+
+If you want the AI to pick the model for you, say so in the prompt itself
+("use Opus 4.8") — puku-cli routes per request, so naming the model in the prompt
+is the reliable way to pin it.
+
 **Ground rules for every prompt**
 
 * Read `docs/DESIGN.md` first. It is the contract. If the PDF and `DESIGN.md` disagree,
@@ -630,7 +650,34 @@ Do this:
      event. A night has maybe a few hundred events, so this is fine, but measure it
      and note it.
 
-3. Docker + deployment artefacts.
+3. Security hardening (DESIGN.md section 18). The service is public and
+   unauthenticated by design - the grader sends no credentials, so auth would break
+   every check - but it must not be unprotected.
+   - Request body size cap: 256 KB. Check Content-Length AND cap the read. A body
+     that is too large is 400 INVALID_FIELD.
+   - Max concurrent in-flight requests: 64, with a fast 503 beyond that. The grader
+     bursts ~30, so the limit must be well above that.
+   - Per-IP rate limit on /decide: 120 requests/minute. Generous enough that the
+     grader's bursts never trip it.
+   - Session cap: at most 500 live sessions. Evict the LEAST RECENTLY USED, never the
+     oldest - an active night must never be evicted for a new one.
+   - Session TTL: 48 hours, so a legitimate night is never evicted mid-flight.
+   - Ruleset limits: at most 500 rules, at most 8 KB per rule text, capped total
+     size. Over the limit -> 422 COMPILATION_FAILED (not a crash).
+   - Compiler recursion depth limit: 20. Deeper nesting -> CompilationError ->
+     422. This is the one that stops a stack overflow from untrusted text.
+   - Event field length caps: 4 KB for memo, 256 for ids. Longer -> 400 INVALID_FIELD.
+   - Strict validation, no coercion: never int("5"), never bool("false"). Booleans
+     are not numbers. This is both a correctness rule from the PDF and a safety rule.
+   - No filesystem writes from request data. No secrets anywhere. Structured JSON logs
+     only - never f-string user data into a log format string.
+   - Disable /docs and /redoc behind a setting (ENABLE_DOCS=false by default in
+     production).
+   - Tests: a 1 MB body is rejected; 100 concurrent requests do not crash the
+     service; a 5 KB memo is rejected; a 50-level nested rule text returns 422 and
+     does not raise.
+
+4. Docker + deployment artefacts.
    - Dockerfile: python:3.11-slim, non-root user, uvicorn with 1 worker, a
      HEALTHCHECK hitting /health, no dev dependencies. Keep it small.
    - docker-compose.yml for local running.
@@ -641,6 +688,11 @@ Do this:
        * deploy/caddy/Caddyfile            - Caddy in front of the app; Caddy gets a
          free Let's Encrypt certificate automatically and renews it. This is how the
          URL becomes public HTTPS.
+       * deploy/render.yaml                - a Render blueprint, for the case where
+         Render is the chosen host. It MUST set the health check path and the
+         instance count to 1, and the README must state the spin-down caveat.
+         (One already exists in deploy/render.yaml - read it, keep it consistent
+         with the final hosting decision, and do not rewrite it from scratch.)
        * deploy/vercel.json                - ONLY as a note that it is unsuitable for
          this service, with the reason. Do NOT wire the API to Vercel.
    - scripts/deploy.sh: build, push the image, restart the service, wait for
@@ -648,7 +700,7 @@ Do this:
    - scripts/smoke_test.sh: hit /health and replay Night 0 against the LIVE public
      URL, and fail loudly on any mismatch. This is what we run before submitting.
 
-4. Reliability.
+5. Reliability.
    - /health must not depend on any session state and must answer even while other
      requests are in flight.
    - The service must survive a process crash: systemd restarts it. Note in the
@@ -658,7 +710,7 @@ Do this:
    - Log every /decide at INFO: session_id, seq, type, decision, matched rules,
      duration. Never log the full customer payload at INFO.
 
-5. README.md. This is graded - the form asks for a complete README with setup
+6. README.md. This is graded - the form asks for a complete README with setup
    instructions, tech stack, and any AI models or coding assistants used.
    - What it is, how to run locally, how to run the tests.
    - The architecture in one text diagram and one paragraph.
@@ -672,29 +724,28 @@ Do this:
      human can follow it. Include the two Night 0 rules and their compiled forms side
      by side.
    - A section on the scoring dimensions and which part of the code serves each.
-   - A section on the hosting decision and why the service must not be serverless.
+   - A section on the hosting decision and why the service must not be serverless or
+     sleep. Be honest about the spin-down tradeoff if the chosen host can sleep.
+   - A short SECURITY section listing the controls that are in place.
    - Deployment instructions with the exact steps to get a public HTTPS URL.
    - How to run the practice night against a live URL.
 
-6. docs/EXPLANATION-VIDEO.md
+7. docs/EXPLANATION-VIDEO.md
    - A 3-5 minute script for the explanation video: the problem, the architecture, the
      compiler, the state machine, the ledger, and what we would do with more time.
      Every member should be able to say their part.
    - The video is the ONLY tie-breaker. Skipping it means 0 in the tie-break. Plan
      for at least two takes of the recording.
 
-7. GitHub setup (the form asks for the repo AND a commit hash):
-   - Create the repository ON GITHUB NOW, under the account of the team leader.
-     It must be PRIVATE.
-   - Add the remote and push. The rulebook says "New repository created after 6:00 PM
-     with regular commits" - so create it now, keep pushing, and make it public only
-     after the 10:00 PM deadline.
+8. GitHub setup (the form asks for the repo AND a commit hash):
+   - The repository is https://github.com/DiprajMitra/Night_Watch.git
+   - Add the remote and push. It must stay PRIVATE until after the 10:00 PM deadline.
    - Make sure the repo description, topics and a README look professional.
    - After 10:00 PM: switch the repo to PUBLIC, and verify
-     `curl -sI https://github.com/<org>/<repo> | head -1` returns 200.
+     `curl -sI https://github.com/DiprajMitra/Night_Watch | head -1` returns 200.
    - Record the FINAL commit hash and put it in the submission form.
 
-8. Final check.
+9. Final check.
    - `make check` passes.
    - The whole practice night passes end to end through the real HTTP server, and
      through the PUBLIC URL (scripts/smoke_test.sh).

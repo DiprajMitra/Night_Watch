@@ -12,13 +12,19 @@ reservations, freezes, the event history — in the memory of a long-running pro
 and that state must survive for the whole 48-hour evaluation window. A stateless
 serverless function cannot host it.
 
-**2. Vercel is the wrong host for `/decide`.** Vercel serverless functions do not
-preserve process memory between invocations. The Hobby plan also caps at 10
-concurrent executions (the grader runs several nights at once, with bursts of ~30
-requests) and does not keep instances warm (cold starts threaten the 90-second
-health-readiness window). Deploying a Docker container to Vercel does not help — the
-Container runtime runs it as a Vercel Function with the same stateless model.
-**Use Vercel for the README and the video if you like; never for the API.**
+**2. Vercel and Render's free tier are both the wrong host for `/decide`.**
+Vercel serverless functions do not preserve process memory between invocations.
+The Hobby plan also caps at 10 concurrent executions (the grader runs several
+nights at once, with bursts of ~30 requests) and does not keep instances warm
+(cold starts threaten the 90-second health-readiness window). Deploying a Docker
+container to Vercel does not help — the Container runtime runs it as a Vercel
+Function with the same stateless model.
+
+Render's **free** web services spin down after **15 minutes without inbound
+traffic** and take **~1 minute** to start again. The grader's per-request budget
+is 8 seconds, so a woken instance times out; worse, the spin-down wipes the
+in-memory session state mid-night and every later event in that night is graded
+wrong. Use Vercel for the README and the video if you like; never for the API.
 
 **3. Nothing changes after 10:00 PM.** The service stays up and unchanged until 10 PM
 on 12 Dec 2026. The repository goes public at 10:05 PM. No redeploys, no commits.
@@ -89,17 +95,24 @@ competition window**, not before.
 On GitHub, as the team leader:
 
 1. **+ → New repository**
-2. Name: `nightwatch` (or `byte-city-night-watch`). **Must be private.**
+2. Name: `Night_Watch` (the URL is `https://github.com/DiprajMitra/Night_Watch.git`).
+   **Must be private.**
 3. **Do not** tick "Add a README" — you have one.
 4. **Do not** add a `.gitignore` or a licence — you have both.
 5. Create.
+
+> **Create it now, inside the competition window.** The rulebook requires a
+> *"new repository created after 6:00 PM with regular commits"*. If the repo
+> already exists from before 6:00 PM, create a new one under a slightly
+> different name and push the history there — a repo with a genuine commit
+> history inside the window scores better than a repo that predates it.
 
 ### 2.2 Connect and push
 
 ```bash
 cd /home/artim/Projects/Ruet_Project
 
-git remote add origin https://github.com/<YOUR-ORG-OR-USERNAME>/nightwatch.git
+git remote add origin https://github.com/DiprajMitra/Night_Watch.git
 git branch -M main
 git push -u origin main
 ```
@@ -127,7 +140,7 @@ ssh-keygen -t ed25519 -C "nightwatch@bytecity"
 cat ~/.ssh/id_ed25519.pub
 # paste it into GitHub → Settings → SSH and GPG keys → New SSH key
 ssh -T git@github.com    # verify
-git remote set-url origin git@github.com:<YOUR-ORG-OR-USERNAME>/nightwatch.git
+git remote set-url origin git@github.com:DiprajMitra/Night_Watch.git
 git push -u origin main
 ```
 
@@ -158,7 +171,7 @@ git log -1 --format=%H
 Verify it worked:
 
 ```bash
-curl -sI https://github.com/<YOUR-ORG-OR-USERNAME>/nightwatch | head -1
+curl -sI https://github.com/DiprajMitra/Night_Watch | head -1
 # HTTP/2 200
 ```
 
@@ -172,12 +185,27 @@ curl -sI https://github.com/<YOUR-ORG-OR-USERNAME>/nightwatch | head -1
 |---|---|---|
 | Session state survives between requests | ✗ | ✓ |
 | ≥30 concurrent requests | ✗ (Hobby caps at 10) | ✓ |
-| Warm instances | ✗ on Hobby | ✓ |
+| Warm instances | ✗ on Hobby / Render free sleeps after 15 min | ✓ |
 | Public HTTPS, permanent | ✓ | ✓ (via Caddy) |
 
 The service runs as **one long-lived process with in-memory state**. One worker
 process. If you ever run more than one, sessions get split across separate memories
 and every night that takes more than one request diverges.
+
+Free-host verdict, checked against each provider's own documentation:
+
+| Host | Spin-down behaviour | Verdict |
+|---|---|---|
+| Vercel serverless | Stateless; Hobby caps at 10 concurrent; not kept warm | **No** |
+| Vercel + Docker | Container runtime is beta, runs as a Vercel Function | **No** |
+| **Render (free)** | Spins down after **15 min** idle; wake takes **~1 min**; 750 instance-hours/month | **No** |
+| Fly.io (free) | 7-day trial / $1 credit for new orgs; always-on VMs ~$2.19/mo | **Not free** |
+| **Oracle Cloud Always Free** (Ampere A1, 2 OCPU / 12 GB) | Always on, in-memory state intact | **Yes** |
+
+If you must use a sleeping host, the only safe path is to move session state into
+an always-available external store (Upstash Redis) and make every transition
+atomic — `docs/DESIGN.md` §10.2. It roughly triples the state-layer complexity and
+risks the concurrency and idempotency dimensions (26 of 100 marks).
 
 ### 3.2 Provision the VM (Oracle Cloud Always Free — recommended)
 
@@ -196,18 +224,27 @@ and every night that takes more than one request diverges.
 
 ### 3.3 Domain
 
-Use a subdomain of a domain you control:
+Use a **subdomain** of a domain you control:
 
 ```
-nightwatch.yourdomain.com.  A  <VM_PUBLIC_IP>
+api.dipraj.bond.  A  <VM_PUBLIC_IP>
 ```
 
-Verify with `dig +short nightwatch.yourdomain.com`.
+Verify with `dig +short api.dipraj.bond`.
+
+> **Important:** `dipraj.bond` already serves a Vercel-hosted site — the apex
+> returns `HTTP 308 → https` with `server: Vercel`, and `www.dipraj.bond` is a
+> CNAME into `*.vercel-dns-017.com`. **Do not change the apex or `www`** or you
+> will break a site that is already running. Add a **new subdomain** instead.
 
 > If you have no domain: the VM's raw IP with Caddy works over HTTP but you will not
 > get a Let's Encrypt certificate for a bare IP, so the grader's "public HTTPS" check
 > fails. **Get a subdomain.** A free domain from a registrar, or Cloudflare's free
 > DNS with a cheap domain, is enough.
+
+> **You may not need a domain at all.** The form only asks for a base URL where
+> `GET /health` returns 200. Render's `onrender.com` hostname, Fly's `*.fly.dev`,
+> or any host-provided HTTPS hostname satisfies it.
 
 ### 3.4 Deploy
 
@@ -222,10 +259,10 @@ sudo chown "$USER" /opt/nightwatch
 cd /opt/nightwatch
 
 # get the code here (clone from your private GitHub repo, or scp it up)
-git clone https://github.com/<YOU>/nightwatch.git .
+git clone https://github.com/DiprajMitra/Night_Watch.git .
 # or: rsync -av --exclude .git --exclude .venv /home/artim/Projects/Ruet_Project/ user@vm:/opt/nightwatch/
 
-export DOMAIN=nightwatch.yourdomain.com
+export DOMAIN=api.dipraj.bond
 ./scripts/deploy.sh
 ```
 
@@ -240,11 +277,11 @@ may take ~30 seconds while the certificate is issued.
 
 ```bash
 # 1. health over the public URL
-curl -s -o /dev/null -w '%{http_code}\n' https://nightwatch.yourdomain.com/health
+curl -s -o /dev/null -w '%{http_code}\n' https://api.dipraj.bond/health
 # 200
 
 # 2. the full practice night against the LIVE public URL
-./scripts/smoke_test.sh https://nightwatch.yourdomain.com
+./scripts/smoke_test.sh https://api.dipraj.bond
 # 7/7 deliveries matched
 ```
 
@@ -282,8 +319,8 @@ Five fields. Fill them like this:
 |---|---|
 | **Team Name** | The exact name you registered with. Case and spacing must match your registration exactly. |
 | **Reference ID** | Your unique ID from registration. Copy it from your registration email or the Discord portal — do not guess. |
-| **Deployed URL** | `https://nightwatch.yourdomain.com` — the public base URL, no trailing slash, no path. It must serve `GET /health` → 200. |
-| **GitHub Repo** | `https://github.com/<YOU>/nightwatch` — **must be public by 10:05 PM.** |
+| **Deployed URL** | `https://api.dipraj.bond` (or whatever host hostname you deployed to) — the public base URL, no trailing slash, no path. It must serve `GET /health` → 200. |
+| **GitHub Repo** | `https://github.com/DiprajMitra/Night_Watch` — **must be public by 10:05 PM.** |
 | **YouTube / Drive Link** | A link anyone can view. Set the sharing to "Anyone with the link" and **test it in a private/incognito window**. Skipping this means 0 in the tie-break. |
 
 Extra things the portal mentions:

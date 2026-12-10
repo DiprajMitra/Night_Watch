@@ -1,0 +1,57 @@
+# Render Blueprint for Night Watch.
+#
+# WARNING — READ BEFORE USING
+# ---------------------------------------------------------------------------
+# Render's FREE web services spin down after 15 minutes without inbound traffic
+# and take roughly 1 minute to start again. Night Watch keeps every session's
+# state (balances, hold reservations, freezes, history) in the memory of one
+# long-running process. A spin-down destroys that state, so a night that is
+# already in progress diverges from the expected answers and every later event
+# in that night is graded wrong.
+#
+# The grader's per-request budget is 8 seconds. A ~1 minute cold start blows it
+# ("Timeout. Every check on that event fails").
+#
+# So this file is provided for completeness, and it is configured for the
+# RESOURCE SPEC (1 instance, health check on /health) — but on the FREE plan it
+# is NOT a safe host for this service.
+#
+# It becomes safe if EITHER:
+#   (a) you move session state into an always-available external store
+#       (Upstash Redis) with atomic transitions — see DESIGN.md 10.2; or
+#   (b) you use a paid Render plan where the service stays resident.
+#
+# See deploy/README.md for the recommended free target (Oracle Cloud Always
+# Free) and docs/DESIGN.md 10.1 for the full host comparison.
+# ---------------------------------------------------------------------------
+
+services:
+  - type: web
+    name: nightwatch
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: starter          # paid & resident. Change to `free` only with an external state store.
+    region: singapore     # closest to the grader
+    instanceCount: 1      # ONE instance. More than one splits session state across processes.
+
+    healthCheckPath: /health
+    healthCheckTimeout: 90
+
+    envVars:
+      - key: NIGHTWATCH_ENV
+        value: production
+      - key: NIGHTWATCH_WORKERS
+        value: "1"
+      - key: NIGHTWATCH_SESSION_TTL_SECONDS
+        value: "172800"     # 48 hours
+      - key: NIGHTWATCH_MAX_BODY_BYTES
+        value: "262144"     # 256 KB
+      - key: NIGHTWATCH_MAX_CONCURRENT_REQUESTS
+        value: "64"
+      - key: NIGHTWATCH_RATE_LIMIT_PER_MINUTE
+        value: "120"
+
+    # Never enable auto-deploy on main after the 10:00 PM deadline.
+    # A redeploy restarts the process and loses every in-flight session.
+    autoDeploy: true
