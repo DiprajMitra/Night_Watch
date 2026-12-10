@@ -151,13 +151,24 @@ class NightDispatcher:
         store: The session store.
     """
 
-    def __init__(self, store: SessionStore | None = None) -> None:
+    def __init__(
+        self,
+        store: SessionStore | None = None,
+        *,
+        gap_timeout_seconds: float | None = None,
+    ) -> None:
         """Build a dispatcher.
 
         Args:
             store: The session store. A fresh one is built if none is given.
+            gap_timeout_seconds: An override for the gap timeout, in seconds.
+                None means the night's own ``gap_timeout_ms`` is used. This is
+                the setting the deployment can use to change how long the
+                service waits for a missing event without the night's
+                configuration being changed.
         """
         self.store = store if store is not None else SessionStore()
+        self.gap_timeout_seconds = gap_timeout_seconds
         self._runtimes: dict[str, _SessionRuntime] = {}
 
     def _runtime(self, session_id: str) -> _SessionRuntime:
@@ -379,12 +390,17 @@ class NightDispatcher:
     def _timeout_seconds(self, session_id: str) -> float:
         """The gap timeout of a session, in seconds.
 
+        The override, when there is one, wins over the night's own
+        ``gap_timeout_ms``: the deployment sets it, and the night is data.
+
         Args:
             session_id: The session id.
 
         Returns:
             The timeout, in seconds.
         """
+        if self.gap_timeout_seconds is not None:
+            return self.gap_timeout_seconds
         state = self.store.get(session_id)
         if state is not None and state.config is not None:
             return state.config.gap_timeout_ms / 1000
