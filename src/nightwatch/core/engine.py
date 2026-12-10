@@ -1,0 +1,373 @@
+"""Running a compiled ruleset against one event's facts.
+
+Why this exists: Rule Language section 1.1 says the job is to "run it exactly".
+This module is that running. It walks the compiled rules in evaluation order,
+tests each condition against the facts map, and reports the first rule that
+matches.
+
+Two rules from the pack shape the whole module:
+
+* Rule Language section 1.2: "``priority`` - Lower is evaluated first. Ties
+  are broken by id in ascending code-point order." and "``stop`` - If this rule
+  **matches**, no later rule is evaluated. A stop rule that does not match has
+  no effect."
+* Rule Language section 1.4, the WANTED box: "For every operator except
+  ``is_missing``, the leaf is false if the fact is missing, null, or of a type
+  the operator or value does not accept. This includes ``neq`` and
+  ``not_in``."
+
+The wanted box is the part that is easy to get wrong and expensive to get
+wrong. A rule that says "the memo is not equal to \\"Cash\\"" is false when the
+memo is missing - NOT true. A rule that says "the payee is new equals the
+number 1" never matches, even when the payee is new, because booleans are not
+numbers. The box is applied ONCE, in :func:`_leaf_holds`, so that every
+operator inherits it and no operator can forget it.
+
+The engine is a pure function: a compiled ruleset and a facts map in, a
+:class:`MatchResult` out. No I/O, no framework imports, no clock.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from nightwatch.core.text import contains_any
+from nightwatch.core.types import (
+    All,
+    Any_,
+    CompiledRule,
+    CompiledRuleset,
+    Condition,
+    Decision,
+    Leaf,
+    Not,
+    ReasonCode,
+)
+
+#: The operators that compare a number with a number.
+_NUMERIC_OPS: frozenset[str] = frozenset({"gt", "gte", "lt", "lte"})
+
+#: The operators that compare for equality, with the value of the same JSON
+#: type as the fact.
+_EQUALITY_OPS: frozenset[str] = frozenset({"eq", "neq"})
+
+#: The operators that take a list of values.
+_LIST_OPS: frozenset[str] = frozenset({"in", "not_in"})
+
+
+@dataclass(frozen=True, slots=True)
+class MatchResult:
+    """What the rule engine decided for one event.
+
+    Rule Language section 1.2: the ``default`` of the ruleset "is used when no
+    rule matches". So a result with no matched rule carries the default
+    decision and the default reason, and ``matched_rule_id`` is None.
+
+    ``matched_rules`` is the list of the rules that matched, in evaluation
+    order. There is usually exactly one, because the first match wins - but a
+    rule with ``stop: false`` does not end the evaluation, so a later rule may
+    match too. The FIRST match is the one that decides the outcome; the later
+    ones are recorded and nothing more.
+
+    ``stopped`` says whether the evaluation ended early because the deciding
+    rule said to stop.
+    """
+
+    decision: Decision
+    reason: ReasonCode
+    freeze: bool
+    matched_rule_id: str | None
+    matched_rules: tuple[str, ...]
+    stopped: bool
+
+
+def evaluate(ruleset: CompiledRuleset, facts: dict[str, Any]) -> MatchResult:
+    """Evaluate a compiled ruleset against one event's facts.
+
+    The rules are walked in evaluation order - ``(priority, id)`` ascending,
+    which :meth:`CompiledRuleset.from_rules` has already arranged. The FIRST
+    rule whose condition is true decides the outcome.
+
+    A rule with ``stop: false`` does not end the evaluation, but it also does
+    not change the outcome: the first match is the one that is reported, and
+    the later matches are only recorded. A rule with ``stop: true`` ends the
+    evaluation, so no later rule is even looked at.
+
+    A disabled rule is skipped completely: it is never evaluated, its facts are
+    never read, and it can never appear in ``matched_rules``.
+
+    Args:
+        ruleset: The compiled ruleset in force for this event.
+        facts: The facts map, keyed by keyword.
+
+    Returns:
+        The result of the evaluation.
+    """
+    matched: list[str] = []
+    deciding: CompiledRule | None = None
+
+    for rule in ruleset.enabled_rules():
+        if not holds(rule.condition, facts):
+            continue
+        matched.append(rule.id)
+        if deciding is None:
+            deciding = rule
+            if rule.stop:
+                break
+
+    if deciding is None:
+        return MatchResult(
+            decision=ruleset.default_decision,
+            reason=ruleset.default_reason,
+            freeze=False,
+            matched_rule_id=None,
+            matched_rules=(),
+            stopped=False,
+        )
+
+    return MatchResult(
+        decision=deciding.outcome.decision,
+        reason=deciding.outcome.reason,
+        freeze=deciding.outcome.freeze,
+        matched_rule_id=deciding.id,
+        matched_rules=tuple(matched),
+        stopped=deciding.stop,
+    )
+
+
+def holds(condition: Condition, facts: dict[str, Any]) -> bool:
+    """Whether a condition tree is true for a facts map.
+
+    Rule Language section 1.3: "Every condition is exactly true or false.
+    There is no third value and nothing ever raises an error."
+
+    The four shapes are exactly what the section names:
+
+    * ``{"all": [c1, c2, ...]}`` - "Every child is true. An empty all is true."
+    * ``{"any": [c1, c2, ...]}`` - "At least one child is true. An empty any is
+      false."
+    * ``{"not": c}`` - "The child is false."
+    * ``{"fact": f, "op": o, "value": v}`` - the comparison.
+
+    Args:
+        condition: The condition node.
+        facts: The facts map, keyed by keyword.
+
+    Returns:
+        True if the condition holds.
+
+    Raises:
+        TypeError: If the condition is not one of the four shapes.
+    """
+    if isinstance(condition, All):
+        return all(holds(child, facts) for child in condition.children)
+    if isinstance(condition, Any_):
+        return any(holds(child, facts) for child in condition.children)
+    if isinstance(condition, Not):
+        return not holds(condition.child, facts)
+    if isinstance(condition, Leaf):
+        return _leaf_holds(condition, facts)
+    raise TypeError(f"not a condition: {condition!r}")
+
+
+def _leaf_holds(leaf: Leaf, facts: dict[str, Any]) -> bool:
+    """Whether one leaf is true, applying the wanted box.
+
+    Rule Language section 1.4, the WANTED box: "For every operator except
+    ``is_missing``, the leaf is false if the fact is missing, null, or of a
+    type the operator or value does not accept. This includes ``neq`` and
+    ``not_in``. A surrounding ``not`` then turns that false into true, and
+    that is intended."
+
+    The box is applied FIRST, before any operator logic, so that no operator
+    can forget it and no operator can accidentally invert it.
+
+    Args:
+        leaf: The leaf.
+        facts: The facts map, keyed by keyword.
+
+    Returns:
+        True if the leaf holds.
+    """
+    if leaf.op == "is_missing":
+        return _is_missing(leaf, facts)
+
+    present = facts.get(leaf.fact)
+    if present is None:
+        # Missing, null, or a keyword the table does not define - all of them
+        # count as missing, and the box makes the leaf false.
+        return False
+
+    if leaf.op in _EQUALITY_OPS:
+        return _equality_holds(leaf, present)
+    if leaf.op in _NUMERIC_OPS:
+        return _numeric_holds(leaf, present)
+    if leaf.op in _LIST_OPS:
+        return _list_holds(leaf, present)
+    if leaf.op == "contains_any":
+        return _contains_any_holds(leaf, present)
+    raise ValueError(f"unknown operator: {leaf.op!r}")
+
+
+def _is_missing(leaf: Leaf, facts: dict[str, Any]) -> bool:
+    """Whether the fact is missing or null.
+
+    Rule Language section 1.4: ``is_missing`` is "The fact is missing or
+    null." It is the one operator the wanted box does not apply to, and it is
+    the only one whose value is ignored.
+
+    Args:
+        leaf: The leaf.
+        facts: The facts map, keyed by keyword.
+
+    Returns:
+        True if the fact is missing or null.
+    """
+    return facts.get(leaf.fact) is None
+
+
+def _same_json_type(left: Any, right: Any) -> bool:
+    """Whether two values have the same JSON type.
+
+    Rule Language section 1.4: "Types are strict. JSON has strings, numbers
+    and booleans, and booleans are not numbers."
+
+    The subtlety is that in Python ``True == 1`` and ``isinstance(True, int)``
+    is true, so a naive comparison would make a boolean fact equal to a
+    numeric value. JSON has no such accident: ``true`` is not ``1``.
+
+    Args:
+        left: The fact's value.
+        right: The leaf's value.
+
+    Returns:
+        True if the values have the same JSON type.
+    """
+    left_is_bool = isinstance(left, bool)
+    right_is_bool = isinstance(right, bool)
+    if left_is_bool != right_is_bool:
+        return False
+    if left_is_bool:
+        return True
+    if isinstance(left, str) != isinstance(right, str):
+        return False
+    if isinstance(left, str):
+        return True
+    if isinstance(left, int) and isinstance(right, int):
+        return True
+    # A list or a dict on either side: JSON equality of arrays and objects is
+    # structural, and the leaf value may hold one.
+    return type(left) is type(right)
+
+
+def _equality_holds(leaf: Leaf, present: Any) -> bool:
+    """Whether an ``eq`` or ``neq`` leaf holds.
+
+    Rule Language section 1.4: "Equal / not equal. Strings are compared
+    exactly: case-sensitive, no trimming."
+
+    The comparison is case-sensitive and untrimmed, so it is a plain
+    ``==`` on the raw values - never on their normalised forms.
+
+    Args:
+        leaf: The leaf.
+        present: The fact's value, which is present and not null.
+
+    Returns:
+        True if the leaf holds.
+    """
+    if not _same_json_type(present, leaf.value):
+        return False
+    equal = present == leaf.value
+    return equal if leaf.op == "eq" else not equal
+
+
+def _numeric_holds(leaf: Leaf, present: Any) -> bool:
+    """Whether a ``gt``, ``gte``, ``lt`` or ``lte`` leaf holds.
+
+    Rule Language section 1.4: "Numeric comparison. The fact must be a
+    number."
+
+    A boolean is not a number, so a boolean fact is false here even though
+    Python would let it be compared with an int.
+
+    Args:
+        leaf: The leaf.
+        present: The fact's value, which is present and not null.
+
+    Returns:
+        True if the leaf holds.
+    """
+    if not isinstance(present, int) or isinstance(present, bool):
+        return False
+    if not isinstance(leaf.value, int) or isinstance(leaf.value, bool):
+        return False
+    if leaf.op == "gt":
+        return present > leaf.value
+    if leaf.op == "gte":
+        return present >= leaf.value
+    if leaf.op == "lt":
+        return present < leaf.value
+    return present <= leaf.value
+
+
+def _list_holds(leaf: Leaf, present: Any) -> bool:
+    """Whether an ``in`` or ``not_in`` leaf holds.
+
+    Rule Language section 1.4: "The fact equals one / none of the elements.
+    An empty array: ``in`` is false, ``not_in`` is true."
+
+    and: "In ``in`` and ``not_in``, an element of a different type never
+    equals the fact."
+
+    The empty case is worth spelling out, because it is the one place where
+    the result is true without the fact matching anything: an empty
+    ``not_in`` is true because no element equals the fact.
+
+    Args:
+        leaf: The leaf.
+        present: The fact's value, which is present and not null.
+
+    Returns:
+        True if the leaf holds.
+    """
+    elements = leaf.value
+    if not isinstance(elements, list):
+        raise ValueError(f"the operator {leaf.op!r} needs a list value")
+
+    matched = any(_same_json_type(present, element) and present == element for element in elements)
+    return matched if leaf.op == "in" else not matched
+
+
+def _contains_any_holds(leaf: Leaf, present: Any) -> bool:
+    """Whether a ``contains_any`` leaf holds.
+
+    Rule Language section 1.4: "After Unicode NFC normalization and
+    lower-casing of both sides, the fact contains at least one element as a
+    substring. An empty array is false."
+
+    and: "``contains_any`` on a fact that is not a string is false, and an
+    empty-string element matches any present string."
+
+    Args:
+        leaf: The leaf.
+        present: The fact's value, which is present and not null.
+
+    Returns:
+        True if the leaf holds.
+    """
+    elements = leaf.value
+    if not isinstance(elements, list):
+        raise ValueError("contains_any needs a list value")
+    if not isinstance(present, str):
+        return False
+    needles = [element for element in elements if isinstance(element, str)]
+    return contains_any(needles, present)
+
+
+__all__ = [
+    "MatchResult",
+    "evaluate",
+    "holds",
+]

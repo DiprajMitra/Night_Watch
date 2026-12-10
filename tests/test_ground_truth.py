@@ -5,21 +5,15 @@ would corrupt the whole project:
 
 1. The compiled rule JSON in ``compile_targets()`` equals the JSON printed in
    Rule Language PDF section 1.7 (page 8). This is the canonical expected output
-   of the compiler - the compiler does not exist yet, so the assertion is marked
-   pending until Prompt 3 builds it.
+   of the compiler, and the compiler is checked against it directly.
 2. The facts map for Night 0 seq 6 has exactly four keys with exactly these values.
 3. The delivery order derived from the night's wave spec is ``[1, 2, 5, 6, 7, 4, 3]``.
-
-The tests that need the compiler are marked ``@pytest.mark.skip`` with a reason and
-are un-skipped in Prompt 3 (``docs/PROMPTS.md``).
 """
 
 from __future__ import annotations
 
 import json
 from typing import Any
-
-import pytest
 
 from tests.fixtures import night0
 from tests.fixtures.expected_facts_seq6 import EXPECTED_FACTS_SEQ6
@@ -136,11 +130,11 @@ def test_english_of_each_target_is_the_ruleset_text_verbatim() -> None:
     assert r3_text == night0.ENGLISH_R_ATO_03_R2
 
 
-@pytest.mark.skip(reason="compiler not written yet; un-skip in Prompt 3")
 def test_compiler_produces_the_pdf_compiled_rules() -> None:
     """The compiler must reproduce Rule Language PDF section 1.7 exactly.
 
-    Un-skipped in Prompt 3, when src/nightwatch/compile/compiler.py exists.
+    Both wordings of R-ATO-02 and the single wording of R-ATO-03 are compiled
+    and compared against the JSON the PDF prints, key by key.
     """
     from nightwatch.compile.compiler import compile_rule
 
