@@ -29,6 +29,13 @@ If you want the AI to pick the model for you, say so in the prompt itself
 ("use Opus 4.8") — puku-cli routes per request, so naming the model in the prompt
 is the reliable way to pin it.
 
+**Running out of time?** Prompts 5, 6 and 7 are marked FAST. They carry an explicit
+instruction to write all the files first, run the checks once, and fix what fails —
+rather than iterating file-by-file. That single change is worth a lot of minutes.
+If you are genuinely short, run **Prompt 6 step 2** (README) and **step 6**
+(submission materials) *before* the optional Prompt 7. A service that is up and
+submitted beats one that is perfect.
+
 **Ground rules for every prompt**
 
 * Read `docs/DESIGN.md` first. It is the contract. If the PDF and `DESIGN.md` disagree,
@@ -506,42 +513,46 @@ Then run `make check`. Then commit:
 
 ---
 
-## Prompt 5 — The HTTP API
+## Prompt 5 — The HTTP API (FAST — write it in one pass)
 
 ```
 Build the HTTP layer: GET /health and POST /decide.
 
+TIME IS SHORT. Work in ONE pass: write all the files, then run the tests once, then
+fix what fails. Do NOT write a file, test it, think about it, rewrite it, and test
+again. Do NOT explore the codebase beyond what you need - DESIGN.md is the contract
+and you have read it.
+
 Read docs/DESIGN.md sections 3 and 17, and Problem Statement sections 5 and 8.
 
-Files to create:
+=== THE CONTRACT (do not re-derive this, just build it) ===
 
 src/nightwatch/api/schemas.py
-  - Pydantic models for the envelope and each event type. Use a discriminated union on
-    `type`.
-  - Be strict on types: amount must be an int (not a float, not a bool - Python's bool
-    is an int subclass, guard against it), seq must be an int, and so on.
+  Pydantic models for the envelope and each event type. Discriminated union on `type`.
+  STRICT types: amount is an int (not float, not bool - bool is an int subclass in
+  Python, guard it explicitly), seq is an int, and so on.
 
 src/nightwatch/api/errors.py
-  - The error code -> HTTP status table from DESIGN.md section 3.
-  - Error precedence, in this order:
+  Error code -> HTTP status table (DESIGN.md section 3).
+  Error precedence, EXACTLY this order:
     MALFORMED_JSON -> MISSING_FIELD -> INVALID_FIELD -> UNKNOWN_TYPE ->
-    UNKNOWN_SESSION -> UNKNOWN_ACCOUNT -> PAYLOAD_MISMATCH -> STALE_SEQ.
-  - Every error body is exactly {"error":"<CODE>"}.
+    UNKNOWN_SESSION -> UNKNOWN_ACCOUNT -> PAYLOAD_MISMATCH -> STALE_SEQ
+  Every error body is exactly {"error":"<CODE>"}.
 
 src/nightwatch/api/app.py
-  - FastAPI app.
-  - GET /health -> 200 {"status":"ok"}. Must answer within 90 s of the grader's first
-    call, and instantly in practice. No dependency on session state.
+  FastAPI app.
+  - GET /health -> 200 {"status":"ok"}. No dependency on session state. Answers even
+    while other requests are in flight.
   - POST /decide -> the single route every event type uses.
-  - The request body is read as raw JSON first, so a malformed body produces
-    MALFORMED_JSON rather than a framework 422.
+  - Read the body as RAW JSON first, so a malformed body gives MALFORMED_JSON rather
+    than a framework 422.
   - Validation order inside the handler:
       1. body is valid JSON and an object -> else MALFORMED_JSON
       2. required fields present and non-null -> else MISSING_FIELD
-      3. fields have the right types and impossible values are rejected
-         (non-integer or non-positive amount, unknown rail, malformed timestamp,
-         unknown enum, non-object customer block) -> else INVALID_FIELD
-      4. type is one of the known event types -> else UNKNOWN_TYPE
+      3. right types, and impossible values rejected (non-integer or non-positive
+         amount, unknown rail, malformed timestamp, unknown enum, non-object customer
+         block) -> else INVALID_FIELD
+      4. type is a known event type -> else UNKNOWN_TYPE
       5. the session exists (a SESSION_START has been seen) -> else UNKNOWN_SESSION
       6. a money event's account_id, or an INTERNAL transfer's counterparty.account_id,
          is in config.accounts -> else UNKNOWN_ACCOUNT
@@ -549,69 +560,65 @@ src/nightwatch/api/app.py
       8. SESSION_START / RULES_UPDATE: compile the ruleset. On failure -> 422
          COMPILATION_FAILED, but the event still takes its seq's turn and a duplicate
          of it also gets 422.
-  - An invalid event (400) changes NO state, is not stored, and does not take its seq's
-    turn.
+  - An invalid event (400) changes NO state, is not stored, and does NOT take its
+    seq's turn.
   - SESSION_START establishes the session: config, accounts with their opening
     balances, the live ruleset, next_expected_seq = 2.
-  - RULES_UPDATE replaces the whole ruleset. On a compile failure the PREVIOUS
-    ruleset stays in force and the night continues with no rules; if the previous
-    ruleset was never compiled, the ruleset is None and every event that reaches the
-    rule engine gets the ruleset default.
-  - Response body for a money event includes decision, reason_codes, matched_rules,
-    actions, balance_after, facts and explanation.
-  - Response body for a non-money event is EXACTLY
-    {"decision":"ACK","reason_codes":["NONE"],"matched_rules":[],"actions":[]}.
+  - RULES_UPDATE replaces the whole ruleset. On a compile failure the PREVIOUS ruleset
+    stays in force; if it was never compiled, the ruleset is None and every event
+    reaching the rule engine gets the ruleset default.
+  - Money-event response body: decision, reason_codes, matched_rules, actions,
+    balance_after, facts, explanation.
+  - Non-money-event response body is EXACTLY:
+      {"decision":"ACK","reason_codes":["NONE"],"matched_rules":[],"actions":[]}
   - facts: exactly the built-in facts and features read by the ENABLED rules of the
-    live ruleset, computed for this event, null for missing. Not event.* echoes, not
-    disabled rules' facts, not features no rule reads.
+    live ruleset, computed for this event, null for missing. NOT event.* echoes, NOT
+    disabled rules' facts, NOT features no rule reads.
   - explanation: a human-readable string. Not scored, but required on money events.
-    Something like "HOLD by R-ATO-03 (ACCOUNT_TAKEOVER); facts: f.mins_since_sim_swap=15,
-    ..." - mirror the Night 0 style.
+    Mirror the Night 0 style, e.g. "HOLD by R-ATO-03 (ACCOUNT_TAKEOVER); facts:
+    f.mins_since_sim_swap=15, ...".
   - Use orjson for responses.
-  - STRUCTURED LOGGING: log session_id, seq, type, decision, matched_rules and
-    duration_ms on every /decide at INFO. Never log the raw customer payload at INFO
-    - memo text, names and amounts are PII-shaped. Log the compiled ruleset at DEBUG.
-  - A catch-all exception handler that returns a 500 with a JSON body, never an HTML
-    error page (a non-JSON body fails the grader's check anyway).
+  - STRUCTURED LOGGING: at INFO log session_id, seq, type, decision, matched_rules and
+    duration_ms on every /decide. NEVER log the raw customer payload at INFO - memo
+    text, names and amounts are PII-shaped. Log the compiled ruleset at DEBUG.
+  - Catch-all exception handler returning a 500 with a JSON body, never an HTML error
+    page (a non-JSON body fails the grader's check anyway).
 
 src/nightwatch/api/deps.py
-  - Lifespan: create the session store, clean up expired sessions.
-  - A background janitor that drops sessions that have seen SESSION_END and have been
-    idle for a while. Do not drop a live session.
+  Lifespan: create the session store, clean up expired sessions. A background janitor
+  drops sessions that have seen SESSION_END and have been idle a while. Never drop a
+  live session.
 
 src/nightwatch/config.py
-  - A typed Settings object built from os.environ (pydantic-settings): host, port,
-    log level, session TTL, gap timeout override. No hardcoded values anywhere else.
-  - Use env_prefix="NIGHTWATCH_" and name the fields EXACTLY like this, because the
-    deployment environment variables are already set on Render and must match:
-      NIGHTWATCH_ENV                  -> env (default "development")
-      NIGHTWATCH_WORKERS              -> workers (default 1; MUST stay 1 - multiple
-                                         workers split session state across separate
-                                         process memories and every multi-request night
-                                         diverges. Reject or ignore values > 1.)
-      NIGHTWATCH_SESSION_TTL_SECONDS  -> session_ttl_seconds (default 172800 = 48 h;
-                                         the evaluation window is 48 hours, so do not
-                                         default to 24 h)
-      NIGHTWATCH_MAX_BODY_BYTES       -> max_body_bytes (default 262144 = 256 KB)
-      NIGHTWATCH_MAX_CONCURRENT_REQUESTS -> max_concurrent_requests (default 64)
-      NIGHTWATCH_RATE_LIMIT_PER_MINUTE   -> rate_limit_per_minute (default 120)
-      NIGHTWATCH_HOST / NIGHTWATCH_PORT -> host / port (default "0.0.0.0" / 8000)
-      NIGHTWATCH_LOG_LEVEL            -> log_level (default "INFO")
-      NIGHTWATCH_GAP_TIMEOUT_SECONDS  -> gap_timeout_seconds (optional override)
-  - Every one of these must actually be READ by the code that enforces it. The
-    body-size cap, the concurrency cap and the rate limit are enforced from
-    Settings, not from a literal in the module. Add a test that sets a tiny
-    max_body_bytes and asserts a larger body is rejected - a Settings field that
-    nothing reads is worse than no field at all, because it looks configured.
+  A typed Settings object (pydantic-settings), env_prefix="NIGHTWATCH_". No hardcoded
+  values anywhere else. The deployment environment variables are ALREADY SET on
+  Render, so the field names MUST match exactly:
+    NIGHTWATCH_ENV                    -> env                    (default "development")
+    NIGHTWATCH_WORKERS                -> workers                (default 1; MUST stay 1 -
+                                           multiple workers split session state across
+                                           separate process memories and every
+                                           multi-request night diverges. Ignore or
+                                           reject values > 1.)
+    NIGHTWATCH_SESSION_TTL_SECONDS    -> session_ttl_seconds    (default 172800 = 48 h;
+                                           the evaluation window is 48 hours - do NOT
+                                           default to 24 h)
+    NIGHTWATCH_MAX_BODY_BYTES         -> max_body_bytes         (default 262144)
+    NIGHTWATCH_MAX_CONCURRENT_REQUESTS-> max_concurrent_requests(default 64)
+    NIGHTWATCH_RATE_LIMIT_PER_MINUTE  -> rate_limit_per_minute  (default 120)
+    NIGHTWATCH_HOST / NIGHTWATCH_PORT -> host / port             (default "0.0.0.0" / 8000)
+    NIGHTWATCH_LOG_LEVEL              -> log_level              (default "INFO")
+    NIGHTWATCH_GAP_TIMEOUT_SECONDS    -> gap_timeout_seconds    (optional override)
+  Every one of these must actually be READ by the code that enforces it. A Settings
+  field that nothing reads is worse than no field at all, because it looks configured.
+  Add a test that sets a tiny max_body_bytes and asserts a larger body is rejected.
 
 src/nightwatch/main.py
-  - uvicorn entrypoint. ONE worker.
+  uvicorn entrypoint. ONE worker.
 
-Tests (tests/integration/test_api.py):
-- Replay Night 0 through the API in the exact wave order the file specifies and assert
+=== TESTS (tests/integration/test_api.py) ===
+- Replay Night 0 through the API in the exact wave order the file specifies; assert
   every delivery's status and body matches the expected body in the file.
-- Also replay Night 0 in seq order and assert the same answers (out-of-order
-  independence).
+- Replay Night 0 in seq order; assert the same answers (out-of-order independence).
 - Malformed JSON -> 400 MALFORMED_JSON.
 - Missing field -> 400 MISSING_FIELD. Null field -> 400 MISSING_FIELD.
 - Non-integer amount -> 400 INVALID_FIELD. Zero or negative amount -> 400 INVALID_FIELD.
@@ -626,348 +633,240 @@ Tests (tests/integration/test_api.py):
   previous ruleset stays in force.
 - GET /health -> 200 {"status":"ok"}.
 
-Then run `make check`. Then commit: `feat(api): health and decide endpoints`.
+Then `make check`. Then commit: `feat(api): health and decide endpoints`.
+
+DONE WHEN: `make check` is green AND the Night 0 replay passes through the real HTTP
+server. If a test fails, fix the CODE, not the test - the expected bodies come from
+the problem pack and are correct by definition.
 ```
 
 ---
 
-## Prompt 6 — Deployment, hardening and the submission
+## Prompt 6 — Deployment, hardening and the submission (FAST)
 
 ```
 Make the service deployable and ready for the grader, then write the submission
 materials.
 
+TIME IS SHORT. Write all the files first, then run the checks once, then fix what
+fails. Do NOT iterate file-by-file. The deployment artefacts (Dockerfile,
+docker-compose.yml, deploy/render.yaml, scripts/keepalive.sh, deploy/caddy/Caddyfile,
+deploy/systemd/nightwatch.service) ALREADY EXIST in this repo - READ them, make them
+consistent, do NOT rewrite them from scratch.
+
 Read docs/DESIGN.md sections 10, 10.1 and 17, and Problem Statement sections 12 and 13.
 
-CRITICAL - THE HOSTING DECISION (read docs/DESIGN.md section 10.1 first):
-The service is STATEFUL. It keeps per-session state (balances, holds, freezes, event
-history) in the memory of a long-running process, for the whole 48-hour evaluation
-window. It therefore CANNOT run as a stateless serverless function.
-
-Vercel serverless functions are therefore WRONG for this service:
-  - process memory does not survive between invocations
-  - the Hobby plan caps at 10 concurrent executions, but the grader runs several
-    nights at once with bursts of ~30 requests
-  - Hobby instances are not kept warm, so cold starts threaten the 90 s health
-    readiness window
-  - deploying a Docker container to Vercel does not help - it runs as a Vercel
-    Function (Container runtime is beta), with the same stateless model
+=== HOSTING (read DESIGN.md 10.1) ===
+The service is STATEFUL: it keeps per-session state (balances, holds, freezes, event
+history) in the memory of one long-running process for the whole 48-hour window. It
+therefore CANNOT run as a stateless serverless function. Vercel serverless functions
+are wrong: process memory does not survive between invocations, the Hobby plan caps at
+10 concurrent executions (the grader runs several nights at once with bursts of ~30),
+and instances are not kept warm. Deploying a Docker container to Vercel does not help
+- it runs as a Vercel Function with the same stateless model.
 
 TARGET: a host that never sleeps, with a public HTTPS URL.
-Preferred (free): Render free tier PLUS a keep-alive cron job. Render's free
-service spins down after 15 min without inbound traffic and takes ~1 min to
-restart, which destroys in-memory session state and breaks the 8 s per-request
-budget - BUT an external HTTP request counts as inbound activity, so a cron job
-pinging /health every 5 minutes holds the instance resident for the whole 48 h
-window. scripts/keepalive.sh already exists in the repo; wire it into a crontab
-entry and VERIFY it (ping, wait 20 min, ping again, confirm the second is fast).
-The keep-alive must run OUTSIDE the Render service - a sleeping instance cannot
-ping itself awake.
-Alternative (free): Koyeb free tier with scale-to-zero DISABLED - a real container
-(1 vCPU / 512 MB / 2000 MB disk), Docker support, its own public HTTPS hostname.
-The scale-to-zero setting is the one that matters: a sleeping instance loses all
-session state and its cold start breaks the 8 s per-request budget.
-Other alternatives: a persistent VM with Caddy in front, Fly.io with
-min_machines_running = 1 (confirm it does not scale to zero), Render on a paid
-plan, Railway, DigitalOcean, a Raspberry Pi at home.
-Not available: Oracle Cloud Always Free (the always-free signup tier is closed
-to new signups), and Render's free tier WITHOUT a keep-alive.
+PREFERRED (free): Render free tier PLUS a keep-alive cron job. Render's free service
+spins down after 15 min without inbound traffic and takes ~1 min to restart, which
+destroys in-memory session state and breaks the 8 s per-request budget - BUT an
+external HTTP request counts as inbound activity, so a cron job pinging /health every
+5 minutes holds the instance resident for the whole 48 h window. scripts/keepalive.sh
+already exists; wire it into a crontab entry and VERIFY it (ping, wait 20 min, ping
+again, confirm the second is fast). It must run OUTSIDE the Render service - a
+sleeping instance cannot ping itself awake.
+ALTERNATIVES: Koyeb free with scale-to-zero DISABLED (a real container; sleeping is
+optional); a persistent VM with Caddy in front; Fly.io with min_machines_running = 1;
+Render on a paid plan; Railway; DigitalOcean; a Raspberry Pi at home.
+NOT AVAILABLE: Oracle Cloud Always Free (signup tier closed to new signups), and
+Render's free tier WITHOUT a keep-alive.
 
-Do this:
+Do this, in this order. Steps 1-3 are the code; 4-6 are the paperwork. If time runs
+short, do 1, 2, 5, 6 and skip 3 and 4 - a working service beats a hardened one.
 
-1. Concurrency safety review.
-   - Confirm the per-session lock design actually permits concurrent SESSIONS.
+1. Concurrency safety review. READ the code, do not redesign it.
+   - Confirm the per-session lock permits concurrent SESSIONS.
    - Confirm the gap-timeout wait does not hold the session lock while sleeping, and
      that a late-arriving event for the same session can wake the waiter.
    - Confirm no module-level mutable state is shared across sessions.
-   - Confirm the deployment runs EXACTLY ONE worker process. Multiple workers would
-     split session state across separate memories and every multi-request night would
-     diverge. Document this in the README.
-   - Add a test that runs 30 concurrent requests across 5 interleaved sessions and
-     asserts no cross-session contamination and no lost balance updates.
+   - Confirm the deployment runs EXACTLY ONE worker. Document this in the README.
+   - ONE test: 30 concurrent requests across 5 interleaved sessions, asserting no
+     cross-session contamination and no lost balance updates.
 
 2. Performance.
-   - Assert in a test that a /decide call takes well under 8 s. Target < 100 ms.
-   - Make sure feature computation is not quadratic over the whole history for every
-     event. A night has maybe a few hundred events, so this is fine, but measure it
-     and note it.
+   - One test asserting a /decide call is well under 8 s (target < 100 ms).
+   - Check feature computation is not quadratic over the whole history. A night has a
+     few hundred events, so this is fine, but measure it and note it.
 
-3. Security hardening (DESIGN.md section 18). The service is public and
-   unauthenticated by design - the grader sends no credentials, so auth would break
-   every check - but it must not be unprotected.
-   Every limit below is read from Settings, NOT hardcoded in the module that
-   enforces it. The deployment already sets these environment variables, and a
-   limit that ignores its configuration is a limit that cannot be tuned.
-
-   - Request body size cap: 256 KB (Settings.max_body_bytes). Check Content-Length
-     AND cap the read. A body that is too large is 400 INVALID_FIELD.
-   - Max concurrent in-flight requests: 64 (Settings.max_concurrent_requests),
-     with a fast 503 beyond that. The grader bursts ~30, so the limit must be well
-     above that.
-   - Per-IP rate limit on /decide: 120 requests/minute
-     (Settings.rate_limit_per_minute). Generous enough that the grader's bursts
-     never trip it.
+3. Security hardening (DESIGN.md section 18). Public and unauthenticated by design -
+   the grader sends no credentials, so auth would break every check - but not
+   unprotected. Every limit is read from Settings, NOT a literal in the enforcing
+   module; the deployment already sets these environment variables, and a limit that
+   ignores its configuration cannot be tuned.
+   - Body size cap: 256 KB (Settings.max_body_bytes). Check Content-Length AND cap
+     the read. Too large -> 400 INVALID_FIELD.
+   - Max concurrent in-flight: 64 (Settings.max_concurrent_requests), fast 503
+     beyond it. The grader bursts ~30, so stay well above that.
+   - Per-IP rate limit on /decide: 120 req/min (Settings.rate_limit_per_minute).
    - Session cap: at most 500 live sessions. Evict the LEAST RECENTLY USED, never the
      oldest - an active night must never be evicted for a new one.
-   - Session TTL: 48 hours (Settings.session_ttl_seconds), so a legitimate night is
-     never evicted mid-flight.
-   - Ruleset limits: at most 500 rules, at most 8 KB per rule text, capped total
-     size. Over the limit -> 422 COMPILATION_FAILED (not a crash).
-   - Compiler recursion depth limit: 20. Deeper nesting -> CompilationError ->
-     422. This is the one that stops a stack overflow from untrusted text.
+   - Session TTL: 48 h (Settings.session_ttl_seconds).
+   - Ruleset limits: at most 500 rules, at most 8 KB per rule text, capped total size.
+     Over the limit -> 422 COMPILATION_FAILED, not a crash.
+   - Compiler recursion depth limit: 20. Deeper -> CompilationError -> 422. This is
+     the one that stops a stack overflow from untrusted text.
    - Event field length caps: 4 KB for memo, 256 for ids. Longer -> 400 INVALID_FIELD.
-   - Strict validation, no coercion: never int("5"), never bool("false"). Booleans
-     are not numbers. This is both a correctness rule from the PDF and a safety rule.
-   - No filesystem writes from request data. No secrets anywhere. Structured JSON logs
-     only - never f-string user data into a log format string.
-   - Disable /docs and /redoc behind a setting (ENABLE_DOCS=false by default in
-     production).
-   - Tests: a 1 MB body is rejected; 100 concurrent requests do not crash the
+   - Strict validation, no coercion: never int("5"), never bool("false"). Booleans are
+     not numbers. Both a correctness rule from the PDF and a safety rule.
+   - No filesystem writes from request data. No secrets. Structured JSON logs only -
+     never f-string user data into a log format string.
+   - Disable /docs and /redoc behind a setting (ENABLE_DOCS=false in production).
+   - FOUR tests: a 1 MB body is rejected; 100 concurrent requests do not crash the
      service; a 5 KB memo is rejected; a 50-level nested rule text returns 422 and
      does not raise.
 
-4. Docker + deployment artefacts.
-   - Dockerfile: python:3.11-slim, non-root user, uvicorn with 1 worker, a
-     HEALTHCHECK hitting /health, no dev dependencies. Keep it small.
-   - docker-compose.yml for local running.
-   - deploy/:
-       * deploy/systemd/nightwatch.service  - a systemd unit with
-         Restart=always, RestartSec=3, ExecStart with --workers 1, and an
-         ExecStartPre that pulls the image
-       * deploy/caddy/Caddyfile            - Caddy in front of the app; Caddy gets a
-         free Let's Encrypt certificate automatically and renews it. This is how the
-         URL becomes public HTTPS.
-       * deploy/render.yaml                - a Render blueprint, for the case where
-         Render is the chosen host. It MUST set the health check path and the
-         instance count to 1, and the README must state the spin-down caveat.
-         (One already exists in deploy/render.yaml - read it, keep it consistent
-         with the final hosting decision, and do not rewrite it from scratch.)
-       * scripts/keepalive.sh              - the keep-alive probe for a sleeping
-         host. It already exists in the repo. READ IT, then wire it into a
-         crontab entry and make sure it is documented in the README, because
-         on Render's free tier it is what keeps the service alive for 48 hours.
-       * deploy/vercel.json                - ONLY as a note that it is unsuitable for
-         this service, with the reason. Do NOT wire the API to Vercel.
-   - scripts/deploy.sh: build, push the image, restart the service, wait for
-     /health, and print the public URL. Idempotent and safe to re-run.
-   - scripts/smoke_test.sh: hit /health and replay Night 0 against the LIVE public
-     URL, and fail loudly on any mismatch. This is what we run before submitting.
+4. Deployment artefacts. These ALREADY EXIST - read, verify, adjust, do not rewrite.
+   - Dockerfile: python:3.11-slim, non-root user, uvicorn with 1 worker, HEALTHCHECK
+     hitting /health. IMPORTANT: it must bind to ${PORT:-8000} because Render injects
+     PORT and routes traffic to the bound port; if the app ignores PORT, Render
+     assumes 10000 and traffic never arrives. VERIFY this is still true.
+   - deploy/render.yaml: health check path /health, instance count 1, plan free, and a
+     comment stating the spin-down caveat and the keep-alive requirement.
+   - scripts/keepalive.sh: the keep-alive probe. It exists and works. Confirm it is
+     referenced in the README.
+   - scripts/deploy.sh and scripts/smoke_test.sh exist. Confirm they are idempotent
+     and that smoke_test.sh replays Night 0 against the LIVE URL and fails loudly.
 
-5. Reliability.
-   - /health must not depend on any session state and must answer even while other
-     requests are in flight.
-   - The service must survive a process crash: systemd restarts it. Note in the
-     README that a restart loses in-flight sessions, which is why there are NO
-     redeploys after 10:00 PM.
-   - Catch-all exception handler that returns a 500 with a JSON body.
-   - Log every /decide at INFO: session_id, seq, type, decision, matched rules,
-     duration. Never log the full customer payload at INFO.
-
-6. README.md. This is graded - the form asks for a complete README with setup
-   instructions, tech stack, and any AI models or coding assistants used.
-   - What it is, how to run locally, how to run the tests.
-   - The architecture in one text diagram and one paragraph.
-   - THE AI CODING ASSISTANT DISCLOSURE. The rulebook says: "AI coding assistants are
-     allowed. List them in your README. Every member must be able to explain the code."
-     Name the assistant and the model used, exactly:
+5. README.md. This is GRADED - the form asks for setup instructions, tech stack, and
+   the AI models/coding assistants used. The README already exists with most of this.
+   - Confirm it has: what it is, how to run locally, how to run the tests.
+   - The architecture as ONE text diagram and one paragraph.
+   - THE AI CODING ASSISTANT DISCLOSURE, verbatim:
        "Built with the assistance of Claude Code (Anthropic Claude Opus 4.8) via
         puku-cli."
-   - The tech stack, with a one-line reason for each choice.
-   - A section explaining, in plain language, how the English rules are compiled, so a
-     human can follow it. Include the two Night 0 rules and their compiled forms side
-     by side.
+   - The tech stack with a one-line reason for each choice.
+   - A plain-language section on how the English rules are compiled, with the two
+     Night 0 rules and their compiled forms side by side.
    - A section on the scoring dimensions and which part of the code serves each.
    - A section on the hosting decision and why the service must not be serverless or
      sleep. Be honest about the spin-down tradeoff if the chosen host can sleep.
-   - A short SECURITY section listing the controls that are in place.
-   - Deployment instructions with the exact steps to get a public HTTPS URL.
-   - How to run the practice night against a live URL.
+   - A short SECURITY section listing the controls in place.
+   - Deployment steps to a public HTTPS URL, and how to run the practice night live.
 
-7. docs/EXPLANATION-VIDEO.md
-   - A 3-5 minute script for the explanation video: the problem, the architecture, the
-     compiler, the state machine, the ledger, and what we would do with more time.
-     Every member should be able to say their part.
-   - The video is the ONLY tie-breaker. Skipping it means 0 in the tie-break. Plan
-     for at least two takes of the recording.
-
-8. GitHub setup (the form asks for the repo AND a commit hash):
+6. Submission materials.
+   - docs/EXPLANATION-VIDEO.md: a 3-5 minute script - problem, architecture, compiler,
+     state machine, ledger, what we would do with more time. The video is the ONLY
+     tie-breaker; skipping it means 0 in the tie-break. Plan two takes.
    - The repository is https://github.com/DiprajMitra/Night_Watch.git
-   - Add the remote and push. It must stay PRIVATE until after the 10:00 PM deadline.
-   - Make sure the repo description, topics and a README look professional.
-   - After 10:00 PM: switch the repo to PUBLIC, and verify
+   - Add the remote and push. It MUST stay PRIVATE until after the 10:00 PM deadline.
+   - Repo description, topics, and a README that look professional.
+   - After 10:00 PM: switch the repo to PUBLIC, then verify
      `curl -sI https://github.com/DiprajMitra/Night_Watch | head -1` returns 200.
-   - Record the FINAL commit hash and put it in the submission form.
+   - Record the FINAL commit hash (`git log -1 --format=%H`) for the submission form.
 
-9. Final check.
-   - `make check` passes.
-   - The whole practice night passes end to end through the real HTTP server, and
-     through the PUBLIC URL (scripts/smoke_test.sh).
-   - The service starts from the Dockerfile and /health returns 200 from the public URL.
-   - Confirm the deployed process runs exactly ONE worker.
-   - Do NOT make the repo public yet. Do NOT redeploy after 10:00 PM - the service
-     must stay up and unchanged for the whole 48-hour evaluation window until 10 PM
-     on 12 Dec 2026.
+FINAL CHECK:
+- `make check` passes.
+- The practice night passes end to end through the real HTTP server, and through the
+  PUBLIC URL (scripts/smoke_test.sh).
+- The service starts from the Dockerfile and /health returns 200 from the public URL.
+- The deployed process runs exactly ONE worker.
+- Do NOT make the repo public yet. Do NOT redeploy after 10:00 PM - the service must
+  stay up and unchanged for the whole 48-hour evaluation window until 10 PM on
+  12 Dec 2026.
+
+Then commit: `chore(deploy): harden, document and prepare the submission`.
 ```
 
 ---
 
-## Prompt 7 — Optional hardening: fuzz the compiler, permute the night (ONLY if you have time)
+## Prompt 7 — Optional hardening (ONLY if there is time left after Prompt 6)
 
-**Read this first: this prompt is OPTIONAL.** Prompts 0–6 are the build. Prompt 7 buys
-margin, not points. **Do not start it unless the deployment is already live, the
-public URL answers, and the practice night replays clean against it.** If the URL
-is not up, this prompt is worthless — the deployment is worth far more than any
-fuzzer.
+```
+OPTIONAL. Run this ONLY if all of these are true: the public URL is live, the practice
+night replays clean against it, and you have 30+ minutes of genuine slack.
 
-Run it only if you have **30+ minutes of genuine slack** before the deadline and
-your teammate is not waiting on you. If you are cutting it fine, skip straight to
-the appendix and submit.
+If the URL is not up, this prompt is WORTHLESS - a working deployment beats a fuzzer
+every time. If you are near the deadline, skip it and spend the time on the video and
+the submission form.
 
-**Why this prompt exists.** Scoring is *graded against our own night*. One wrong
-answer cascades: every later event in that night is computed from a wrong balance,
-so a single compiler bug can cost an entire night's worth of dimensions rather
-than one check. These four additions attack exactly that, in order of value per
-minute:
+Time-box to 30 MINUTES. If it is not working by then, `git checkout` the branch, keep
+the passing state, and move on.
 
-1. **The compiler is the single highest-leverage component** (14 marks directly,
-   plus it decides every consequence downstream). A parser that guesses when it is
-   unsure produces a *plausible* wrong tree — and a plausible wrong tree passes a
-   smoke test. That is the worst possible failure mode.
-2. **The rule text in the hidden set will not be the exact text we practised on.**
-   The two Night 0 rules come in two different English wordings (R-1 and R-2). If
-   our compiler only handles the exact strings we saw, we pass the practice night
-   and fail the real one.
-3. **The night can arrive in any delivery order.** Our practice set has one
-   canonical wave. The grader controls the order.
+WHY: scoring is graded against our own night, so one wrong answer cascades into every
+later event. These four additions attack exactly that, in priority order.
 
-Do this:
+1. A compiler differential fuzzer.
+   Write a SECOND, deliberately naive reference parser from scratch (different
+   strategy: tokenise, find and/or/not at clause boundaries, match clauses against the
+   keyword table positionally - no phrase-matching machinery). Generate rule
+   sentences from every keyword-table row wrapped in each connective template, then
+   MUTATE them: drop a keyword, swap two clauses, change an operator (greater than ->
+   less than), change a number, a unit, a subject, a window length.
+   Assert over the whole corpus:
+   - The two parsers agree on the NORMALISED tree (compare structurally, ignoring key
+     order and cosmetic formatting).
+   - CRITICAL: when they disagree, the production compiler raises CompilationError
+     rather than returning a tree. A disagreement where production RETURNS a tree is
+     a BUG in the production compiler - it guessed. Write every such case down.
+   - The production compiler never raises an unexpected exception type - always
+     CompilationError (-> 422), never KeyError/AttributeError/RecursionError.
+   - Every tree satisfies the structural invariants: a leaf has exactly one operator;
+     all/any have at least one child; not has exactly one child; every leaf
+     references a fact that exists in the keyword table; every operator is in the
+     closed vocabulary; no tree exceeds the depth cap.
+   Use a FIXED seed and COMMIT the seed and the corpus. A fuzzer that finds nothing
+   because it is not reproducible is worth nothing.
+   If the fuzzer finds bugs, fix the PRODUCTION compiler, not the reference parser.
 
-### 1. A differential fuzzer for the compiler
+2. A paraphrase corpus.
+   For each of the two Night 0 rules write at least FOUR semantically identical
+   English wordings - including the official R-1 and R-2 forms, a terse imperative
+   form, and a form with different connective phrasing but the same boolean structure.
+   Assert each compiles to a tree SEMANTICALLY EQUIVALENT to the canonical wording:
+   same boolean structure and same leaves (fact, operator, value). Leaf ORDER inside
+   an all may differ, and trees may be re-associated (all[a, all[b, c]] equals
+   all[all[a, b], c]).
+   Also assert NEGATIVE cases: a sentence that looks close but means something
+   different (different window, subject, or comparison direction) must either
+   compile to a DIFFERENT tree or fail to compile. It must never silently compile to
+   the same tree. This catches a parser that ignores the window length or operator.
 
-Write `tests/fuzz_compiler.py` (or `src/nightwatch/compile/fuzz.py` invoked by a
-pytest test). The idea is to **cross-check two independent implementations** of
-the same parse:
+3. A second-opinion compile mode.
+   Add an OPTIONAL cross-check enabled by NIGHTWATCH_COMPILE_STRICT=1, used only in
+   tests - NEVER in production, where it would double the latency. The production
+   compiler produces the tree; the reference parser independently produces one; if
+   they disagree and production did not raise, strict mode raises CompilationError
+   (-> 422). Note in the README that the grader runs in normal mode.
+   Do NOT enable strict mode for the deployment.
 
-* The **production compiler** (the deterministic one built in Prompt 3).
-* A **reference parser** written from scratch, simpler and deliberately naive —
-  it re-derives the condition tree from the sentence using a different strategy
-  (for example: tokenise, find the boolean connectives by scanning for
-  "and"/"or"/"not" at clause boundaries, then match each clause against the
-  keyword table positionally, without the production compiler's phrase-matching
-  machinery).
+4. Replay the practice night in every delivery permutation.
+   Extend scripts/replay_night.py with --permute: enumerate EVERY ordering of
+   Night 0's seven deliveries that respects the night's wave spec, replay each
+   against a fresh service instance, and diff every field of every response.
+   - Assert decisions and consequences are IDENTICAL across all permitted orderings
+     - that is the point of the out-of-order and idempotency dimensions.
+   - The facts map may legitimately differ per event (a window that includes the
+     current event depends on arrival order), so compare facts only where the spec
+     makes them order-independent, and document in the test why the others differ.
+   - Replaying the same delivery twice returns the identical response and does NOT
+     double-apply the money movement (idempotency).
+   - A stale sequence is rejected with 409 STALE_SEQ; a replayed seq with a
+     different payload is rejected with 409 PAYLOAD_MISMATCH.
+   At minimum run three orderings: the canonical wave, its reverse, and one fully
+   shuffled ordering the wave spec permits. If the full enumeration is slow, keep it
+   as a @pytest.mark.slow test and always run the three named ones in the default
+   suite.
 
-Generate a corpus of rule sentences by:
-* taking each keyword-table row from `problem_set/Night_Watch_Rule_Language.pdf`
-  and wrapping it in each of the connective templates the language defines
-  ("all of", "any of", "not", nesting);
-* applying **mutations** to the corpus: drop a keyword, swap two clauses, change an
-  operator (`greater than` → `less than`), change a number, change a unit, change
-  a subject, change a window length.
-
-Then assert, over the whole corpus:
-
-* The two parsers agree on the **normalised condition tree** — compare the tree
-  structurally, ignoring key order and cosmetic formatting.
-* **When they disagree, the production compiler raises `CompilationError` rather
-  than returning a tree.** This is the property that actually matters. A
-  disagreement where the production compiler returns a tree is a **bug in the
-  production compiler** — it guessed. Every such case is a finding; write each one
-  down with the offending sentence.
-* The production compiler **never raises an unexpected exception type** — always
-  `CompilationError` (which maps to 422), never `KeyError`/`AttributeError`/
-  `RecursionError` escaping to the caller.
-* The compiled tree satisfies the **structural invariants** from the Rule
-  Language PDF: leaf nodes have exactly one operator, `all`/`any` have at least
-  one child, `not` has exactly one child, every leaf references a fact that exists
-  in the keyword table, every operator is in the closed vocabulary, and no tree
-  exceeds the depth cap.
-
-Run the fuzzer with a fixed seed and **commit the seed and the corpus**. A fuzzer
-that finds nothing because it is not reproducible is worth nothing.
-
-**If the fuzzer finds bugs in the production compiler, fix the production
-compiler, not the reference parser.** The production compiler is what runs.
-
-### 2. A paraphrase corpus for the rule language
-
-Create `tests/fixtures/paraphrases.py`: for each of the two Night 0 rules, write
-**at least four semantically identical English wordings** — including the two
-official R-1 and R-2 forms, a terse imperative form, and a form with different
-connective phrasing but the same boolean structure.
-
-For every paraphrase, assert that the compiled tree is **semantically equivalent**
-to the tree for the canonical wording. Compare **semantically**, not byte-wise:
-two trees are equivalent if they have the same boolean structure and the same
-leaves (same fact, same operator, same value) — the leaf *order* inside an `all`
-may differ, and the tree may be re-associated (`all[a, all[b, c]]` and
-`all[all[a, b], c]` are equivalent).
-
-Also assert the **negative** cases: sentences that *look* close but mean something
-different (a different window, a different subject, a different comparison
-direction) must either compile to a *different* tree or fail to compile. They must
-never silently compile to the same tree as the canonical wording. This is what
-catches a parser that ignores the window length or the operator.
-
-### 3. A second-opinion compile mode
-
-Add an **optional** compile-time cross-check, enabled by an environment variable
-(`NIGHTWATCH_COMPILE_STRICT=1`) and used only in tests — never in production,
-where it would double the latency.
-
-* The production compiler produces the tree.
-* The reference parser independently produces a tree.
-* If they disagree **and** the production compiler did not raise, the strict mode
-  raises `CompilationError` (→ 422 `COMPILATION_FAILED`).
-
-This turns the fuzzer's offline finding into a **runtime guarantee**: in strict
-mode the service would rather refuse a rule than mis-apply one. Note in the
-README that the grader will run in normal (non-strict) mode, and that strict mode
-is a development tool.
-
-**Do not enable strict mode for the deployment.** It is a safety net for
-development, not the production configuration.
-
-### 4. Replay the practice night in every delivery permutation
-
-Extend `scripts/replay_night.py` with a `--permute` mode:
-
-* Enumerate **every** ordering of Night 0's seven deliveries that respects the
-  constraints in the night file (the wave spec), and for each ordering, replay it
-  against a fresh service instance and diff every field of every response against
-  the expected body.
-* Assert that the **decisions and consequences are identical across all
-  permitted orderings** — that is the whole point of the out-of-order and
-  idempotency dimensions. The `facts` map may legitimately differ per event
-  (a window that includes the current event depends on when the event arrives),
-  so compare facts **only where the specification makes them order-independent**,
-  and document in the test why the others differ.
-* Assert that **replaying the same delivery twice** returns the identical response
-  and does not double-apply the money movement (the idempotency dimension).
-* Assert that a **stale sequence** (a seq already superseded) is rejected with
-  `409 STALE_SEQ`, and that a **replayed seq with a different payload** is
-  rejected with `409 PAYLOAD_MISMATCH`.
-
-At minimum, run these three orderings: the canonical wave, its reverse, and one
-fully shuffled ordering that the wave spec permits. If the full enumeration is
-slow, keep the full enumeration as a slow-marked test and always run the three
-named ones in the default suite.
-
-### 5. Finish
-
-* `ruff check .`, `ruff format --check .`, `mypy src/nightwatch`, `pytest -q` all
+FINISH:
+- `ruff check .`, `ruff format --check .`, `mypy src/nightwatch`, `pytest -q` all
   clean.
-* `pytest -q -m slow` passes (the full permutation enumeration).
-* Re-run `./scripts/smoke_test.sh https://<your-public-url>` — the fuzzer must
-  not have changed any behaviour the real service depends on.
-* **Commit.** Conventional-commit message, e.g.
-  `test: add compiler differential fuzzer and night permutation replay`.
-* **Do not redeploy.** If a fix to the production compiler was needed, redeploy
-  **once**, re-run the smoke test, and then stop. If it is past 9:55 PM, do not
-  redeploy at all — a broken deploy is far worse than a missed improvement.
-
-**Time-box this to 30 minutes.** If it is not working by then, `git checkout` the
-branch, keep the passing state, and spend the remaining time on the video and the
-submission form.
+- `pytest -q -m slow` passes.
+- Re-run scripts/smoke_test.sh against the PUBLIC URL - the fuzzer must not have
+  changed behaviour the real service depends on.
+- Commit: `test: add compiler differential fuzzer and night permutation replay`.
+- Do NOT redeploy. If a production-compiler fix was needed, redeploy ONCE, re-run the
+  smoke test, then stop. If it is past 9:55 PM, do not redeploy at all - a broken
+  deploy is far worse than a missed improvement.
+```
 
 ---
 
@@ -983,6 +882,7 @@ submission form.
 | 9:20 PM | Prompt 6 (Docker, deploy, README, GitHub, video script). **Get the public URL up.** |
 | 9:35 PM | Smoke test against the public URL. Fix only what is broken. |
 | 9:40 PM | **Prompt 7 (optional)** — only if the URL is live, the night replays clean, and you have 30+ min of slack. Otherwise skip it. |
+| 9:50 PM | Record the video. **Do not start this at 9:55 — it is the tie-breaker and it is not optional.** |
 | 9:55 PM | Final commit. Freeze the code. **Do not touch the deployment after this.** |
 | 10:00 PM | Submit: base URL, GitHub repo, commit hash, video link. Repo public by 10:05 PM. |
 | 10:05 PM | Switch the repo to public. Verify it loads. Stop touching everything. |
@@ -991,6 +891,15 @@ submission form.
 **If you are running late, cut in this order:** features → compiler → pipeline → API →
 deployment. Never cut the compiler: without it every night fails the rule-engine
 dimension and the whole night diverges.
+
+**Fast-mode reminders** (Prompts 5-7):
+* Write all the files, then run the checks once. Do not iterate file-by-file.
+* If a test fails, fix the CODE, not the test — the expected bodies come from the
+  problem pack and are correct by definition.
+* Prompt 6's step 1 (concurrency review) is a READ, not a redesign. Do not refactor
+  working code to satisfy it.
+* Prompt 6's steps 3 and 4 are optional. If time is short, do 1, 2, 5, 6.
+* The deployment artefacts already exist in the repo. Read them; do not rewrite them.
 
 **Hard rules after 10:00 PM**
 * No redeploys. No commits. The deployed service must not change.
