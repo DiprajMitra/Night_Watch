@@ -367,6 +367,14 @@ def compute_facts(
     live ruleset reads, computed for this event, with null for a missing
     value."
 
+    The map is keyed in the order the rules READ the facts, not in
+    alphabetical order. The pack's own answers are written that way, and the
+    map goes on the wire as a JSON object, so the key order is visible:
+    Night 0's seq 6 answers with the facts in the order
+    ``f.mins_since_sim_swap, counterparty.is_new, f.out_count_10m,
+    f.failed_logins_45m`` - which is R-ATO-02's reading order followed by the
+    one new fact R-ATO-03 reads.
+
     Args:
         event: The current event.
         history: The processed events of the night, in seq order.
@@ -383,7 +391,9 @@ def compute_facts(
 
     facts: dict[str, Any] = {}
     builtins = compute_builtins(event, session, history)
-    for keyword in sorted(wanted):
+    for keyword in facts_in_reading_order(ruleset):
+        if keyword not in wanted:
+            continue
         spec = KEYWORD_TABLE.get(keyword)
         if spec is None:
             # A rule that names something the table does not define reads a
@@ -396,6 +406,122 @@ def compute_facts(
         elif spec.kind == "feature":
             facts[keyword] = compute_feature(spec, event, history)
     return facts
+
+
+def compute_evaluation_facts(
+    event: Event,
+    history: tuple[Event, ...],
+    session: SessionView,
+    ruleset: CompiledRuleset | None,
+) -> dict[str, Any]:
+    """The facts map the rule engine evaluates against.
+
+    This is :func:`compute_facts` PLUS the ``event.*`` paths the rules read.
+
+    The two maps are different on purpose. Problem Statement section 8 says
+    the RESPONSE's ``facts`` map must "not echo event.* fields" - so
+    ``event.amount`` never appears in the answer. But the rules still have to
+    be able to READ it: Rule Language section 1.5 says "Any field of the
+    **current event** by its dotted path", and Night 0's R-ATO-02 reads
+    ``event.amount``.
+
+    So the engine is given the event's own fields as well, and the response
+    is given the table's facts alone.
+
+    Args:
+        event: The current event.
+        history: The processed events of the night, in seq order.
+        session: The session view.
+        ruleset: The live ruleset, or None.
+
+    Returns:
+        The facts map the engine evaluates against.
+    """
+    facts = compute_facts(event, history, session, ruleset)
+    if ruleset is None:
+        return facts
+
+    for path in _event_paths_in(ruleset):
+        if path in facts:
+            continue
+        facts[path] = value_of(event, path)
+    return facts
+
+
+def _event_paths_in(ruleset: CompiledRuleset) -> list[str]:
+    """The ``event.*`` paths the enabled rules read, in reading order.
+
+    Args:
+        ruleset: The live ruleset.
+
+    Returns:
+        The paths, e.g. ``["event.amount"]``.
+    """
+    return [
+        keyword
+        for keyword in facts_in_reading_order(ruleset)
+        if keyword.startswith("event.")
+    ]
+
+
+def facts_in_reading_order(ruleset: CompiledRuleset | None) -> list[str]:
+    """The facts the live ruleset reads, in the order the rules read them.
+
+    The rules are walked in evaluation order - Rule Language section 1.2:
+    "Lower is evaluated first. Ties are broken by id in ascending code-point
+    order" - and each rule's condition tree is walked in the order it is
+    written: the children of an ``all`` or an ``any`` in order, and the child
+    of a ``not``. A fact named twice is listed once, at its FIRST mention.
+
+    Args:
+        ruleset: The live ruleset, or None.
+
+    Returns:
+        The keywords, in reading order, with no repeats.
+    """
+    if ruleset is None:
+        return []
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for rule in ruleset.enabled_rules():
+        for keyword in _facts_in_condition_ordered(rule.condition):
+            if keyword in seen:
+                continue
+            seen.add(keyword)
+            ordered.append(keyword)
+    return ordered
+
+
+def _facts_in_condition_ordered(condition: Any) -> list[str]:
+    """Every fact named by a condition tree, in the order the tree names them.
+
+    Args:
+        condition: A condition node.
+
+    Returns:
+        The keywords, in reading order, with no repeats.
+    """
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, Leaf):
+            if node.fact not in seen:
+                seen.add(node.fact)
+                found.append(node.fact)
+            return
+        children = getattr(node, "children", None)
+        if children is not None:
+            for child in children:
+                walk(child)
+            return
+        child = getattr(node, "child", None)
+        if child is not None:
+            walk(child)
+
+    walk(condition)
+    return found
 
 
 def facts_read_by(ruleset: CompiledRuleset | None) -> set[str]:
@@ -450,7 +576,9 @@ def _facts_in_condition(condition: Any) -> set[str]:
 
 
 __all__ = [
+    "compute_evaluation_facts",
     "compute_facts",
     "compute_feature",
+    "facts_in_reading_order",
     "facts_read_by",
 ]

@@ -139,7 +139,7 @@ class FakeSession:
         return self._balance
 
     @property
-    def confirmed_fraud_payees(self) -> frozenset[str]:
+    def confirmed_fraud(self) -> frozenset[str]:
         return self._fraud
 
 

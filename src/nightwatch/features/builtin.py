@@ -48,7 +48,7 @@ class SessionView(Protocol):
     Attributes:
         available_balance: What the customer could still spend from the account
             right now. The state layer owns balances; this is a read-only view.
-        confirmed_fraud_payees: The payee accounts the analysts have confirmed as
+        confirmed_fraud: The payee accounts the analysts have confirmed as
             fraudsters. Problem Statement section 10.4: "A FRAUD verdict on a
             TRANSFER also tells you that its payee is a fraudster... From then on,
             counterparty.confirmed_fraud is true for every transfer to that payee."
@@ -58,7 +58,7 @@ class SessionView(Protocol):
     def available_balance(self) -> int: ...
 
     @property
-    def confirmed_fraud_payees(self) -> frozenset[str]: ...
+    def confirmed_fraud(self) -> frozenset[str]: ...
 
 
 def account_balance(event: Event, session: SessionView) -> int | None:
@@ -220,7 +220,7 @@ def counterparty_confirmed_fraud(event: Event, session: SessionView) -> bool | N
     counterparty = event.counterparty
     if counterparty is None or counterparty.account_id is None:
         return None
-    return counterparty.account_id in session.confirmed_fraud_payees
+    return counterparty.account_id in session.confirmed_fraud
 
 
 def counterparty_mins_since_beneficiary_add(
