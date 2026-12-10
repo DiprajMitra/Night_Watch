@@ -176,9 +176,34 @@ tail -f /tmp/nightwatch-keepalive.log
 **The keep-alive must NOT run on the Render service itself** — a sleeping
 instance cannot ping itself awake.
 
-If your laptop sleeps, put the cron on a free scheduler instead:
-[cron-job.org](https://cron-job.org) (every 5 min), or a GitHub Actions
-`schedule` workflow.
+**The host running the keep-alive must itself never sleep.** A laptop that
+suspends stops running cron, the keep-alive stops, and Render spins the
+service down — losing every in-flight session. On a laptop, mask the sleep
+targets and disable the desktop's idle-suspend:
+
+```bash
+# Without sudo (systemd will ask for polkit auth):
+systemctl mask sleep.target suspend.target hibernate.target
+
+# Turn off the GNOME/KDE idle suspend:
+gsettings set org.gnome.desktop.session idle-delay 0
+gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing'
+```
+
+A systemd user timer is a more robust alternative to cron, because it survives
+a suspend and fires immediately on resume (`Persistent=true`):
+
+```bash
+mkdir -p ~/.config/systemd/user
+# nightwatch-keepalive.service -> ExecStart=<repo>/scripts/keepalive.sh <url>
+# nightwatch-keepalive.timer  -> OnUnitActiveSec=5min, Persistent=true
+systemctl --user daemon-reload
+systemctl --user enable --now nightwatch-keepalive.timer
+```
+
+Even better, put the cron on a free external scheduler so it does not matter
+what the laptop does: [cron-job.org](https://cron-job.org) (every 5 min), or a
+GitHub Actions `schedule` workflow.
 
 ### Verify the keep-alive actually works
 
