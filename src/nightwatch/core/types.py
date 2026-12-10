@@ -35,6 +35,34 @@ class Decision(StrEnum):
     DECLINE = "DECLINE"
     ACK = "ACK"
 
+    @property
+    def severity(self) -> int:
+        """How strict this decision is, for combining matched rules.
+
+        The organizers' clarification: "The rule engine chooses the strictest
+        decision among the matched rules: DECLINE > HOLD > APPROVE." So the
+        comparison is a total order over the three money decisions, and the
+        strictest matched rule decides the outcome.
+
+        ``ACK`` is not a money decision - it is what a non-money event gets -
+        so it never wins a rule comparison. It is given severity 0, below
+        ``APPROVE``, which keeps the ordering total without changing the
+        meaning of any money decision.
+        """
+        return _DECISION_SEVERITY[self]
+
+
+#: The severity of each decision, from the least strict to the strictest.
+#:
+#: The organizers' clarification: "DECLINE > HOLD > APPROVE". The numbers are
+#: only an ordering device; the names are what the pack prints.
+_DECISION_SEVERITY: dict[Decision, int] = {
+    Decision.ACK: 0,
+    Decision.APPROVE: 1,
+    Decision.HOLD: 2,
+    Decision.DECLINE: 3,
+}
+
 
 class ReasonCode(StrEnum):
     """Every reason code a response may carry.
@@ -466,6 +494,113 @@ class Event:
         ``f.cp_senders_30m``.
         """
         return self.counterparty.account_id if self.counterparty is not None else None
+
+    def to_json(self) -> dict[str, Any]:
+        """The event as a JSON-shaped dictionary.
+
+        This is the wire shape of the event, used to hash a delivery: two
+        deliveries of the same event must produce the same dictionary, so the
+        nested blocks are rendered in their wire form and the timestamps are
+        rendered in the pack's fixed format.
+
+        A field that the event does not carry is simply absent, which is what
+        distinguishes "the field is missing" from "the field is null".
+
+        Returns:
+            A JSON-serialisable dictionary.
+        """
+        payload: dict[str, Any] = {
+            "session_id": self.session_id,
+            "seq": self.seq,
+            "type": self.type,
+            "ts": self.ts.isoformat(),
+            "received_at": self.received_at.isoformat(),
+        }
+
+        if self.customer is not None:
+            payload["customer"] = {
+                "id": self.customer.id,
+                "segment": self.customer.segment,
+                "age_band": self.customer.age_band,
+                "account_age_days": self.customer.account_age_days,
+                "last_active_days": self.customer.last_active_days,
+                "avg_monthly_out": self.customer.avg_monthly_out,
+                "home_geo": self.customer.home_geo,
+            }
+        if self.account_id is not None:
+            payload["account_id"] = self.account_id
+        if self.amount is not None:
+            payload["amount"] = self.amount
+        if self.memo is not None:
+            payload["memo"] = self.memo
+        if self.device_id is not None:
+            payload["device_id"] = self.device_id
+        if self.old_device_id is not None:
+            payload["old_device_id"] = self.old_device_id
+        if self.new_device_id is not None:
+            payload["new_device_id"] = self.new_device_id
+        if self.geo is not None:
+            payload["geo"] = self.geo
+        if self.rail is not None:
+            payload["rail"] = self.rail
+        if self.card_id is not None:
+            payload["card_id"] = self.card_id
+        if self.agent_id is not None:
+            payload["agent_id"] = self.agent_id
+        if self.merchant is not None:
+            payload["merchant"] = {
+                "id": self.merchant.id,
+                "category": self.merchant.category,
+                "country": self.merchant.country,
+            }
+        if self.beneficiary is not None:
+            payload["beneficiary"] = {
+                "account_id": self.beneficiary.account_id,
+                "bank": self.beneficiary.bank,
+                "name": self.beneficiary.name,
+            }
+        if self.counterparty is not None:
+            payload["counterparty"] = {
+                "account_id": self.counterparty.account_id,
+                "bank": self.counterparty.bank,
+                "name": self.counterparty.name,
+                "first_seen": self.counterparty.first_seen,
+            }
+        if self.entry_mode is not None:
+            payload["entry_mode"] = self.entry_mode
+        if self.biller_category is not None:
+            payload["biller_category"] = self.biller_category
+        if self.source is not None:
+            payload["source"] = self.source
+        if self.source_country is not None:
+            payload["source_country"] = self.source_country
+        if self.success is not None:
+            payload["success"] = self.success
+        if self.method is not None:
+            payload["method"] = self.method
+        if self.ref_seq is not None:
+            payload["ref_seq"] = self.ref_seq
+        if self.verdict is not None:
+            payload["verdict"] = self.verdict
+        if self.config is not None:
+            payload["config"] = {
+                "night_start": self.config.night_start.isoformat(),
+                "night_end": self.config.night_end.isoformat(),
+                "hold_capacity_per_hour": self.config.hold_capacity_per_hour,
+                "gap_timeout_ms": self.config.gap_timeout_ms,
+                "accounts": [
+                    {
+                        "account_id": account.account_id,
+                        "customer_id": account.customer_id,
+                        "balance": account.balance,
+                    }
+                    for account in self.config.accounts
+                ],
+                "rules": self.config.rules,
+            }
+        if self.rules is not None:
+            payload["rules"] = self.rules
+        return payload
 
 
 #: The event types the pack defines (Problem Statement section 7.3).

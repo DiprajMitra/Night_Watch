@@ -602,8 +602,8 @@ def test_a_disabled_rule_is_never_evaluated() -> None:
     assert result.decision is Decision.APPROVE
 
 
-def test_the_first_match_wins() -> None:
-    """The first rule whose condition is true decides the outcome."""
+def test_the_strictest_matched_decision_wins() -> None:
+    """The strictest decision among the matched rules decides the outcome."""
     ruleset = _ruleset_of(
         (
             "R-FIRST",

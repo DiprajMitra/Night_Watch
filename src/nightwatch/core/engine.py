@@ -2,10 +2,10 @@
 
 Why this exists: Rule Language section 1.1 says the job is to "run it exactly".
 This module is that running. It walks the compiled rules in evaluation order,
-tests each condition against the facts map, and reports the first rule that
-matches.
+tests each condition against the facts map, and reports what the matched rules
+decide together.
 
-Two rules from the pack shape the whole module:
+Three rules from the pack shape the whole module:
 
 * Rule Language section 1.2: "``priority`` - Lower is evaluated first. Ties
   are broken by id in ascending code-point order." and "``stop`` - If this rule
@@ -15,6 +15,9 @@ Two rules from the pack shape the whole module:
   ``is_missing``, the leaf is false if the fact is missing, null, or of a type
   the operator or value does not accept. This includes ``neq`` and
   ``not_in``."
+* The organizers' clarification on several matched rules: "The rule engine
+  chooses the strictest decision among the matched rules: DECLINE > HOLD >
+  APPROVE."
 
 The wanted box is the part that is easy to get wrong and expensive to get
 wrong. A rule that says "the memo is not equal to \\"Cash\\"" is false when the
@@ -22,6 +25,14 @@ memo is missing - NOT true. A rule that says "the payee is new equals the
 number 1" never matches, even when the payee is new, because booleans are not
 numbers. The box is applied ONCE, in :func:`_leaf_holds`, so that every
 operator inherits it and no operator can forget it.
+
+The STRICTEST WINS rule is the other part that is easy to get wrong. It is NOT
+first-match-wins: a rule with ``stop: false`` that matches does not end the
+evaluation, and a later rule may match with a stricter decision. Every matched
+rule gets a vote, and the strictest decision among them decides. The
+organizers' second clarification says the same thing about the reasons:
+"reason_codes contains reasons only from matched rules whose decision is the
+winning rule-engine decision, not from every matched rule."
 
 The engine is a pure function: a compiled ruleset and a facts map in, a
 :class:`MatchResult` out. No I/O, no framework imports, no clock.
@@ -64,35 +75,68 @@ class MatchResult:
     rule matches". So a result with no matched rule carries the default
     decision and the default reason, and ``matched_rule_id`` is None.
 
-    ``matched_rules`` is the list of the rules that matched, in evaluation
-    order. There is usually exactly one, because the first match wins - but a
-    rule with ``stop: false`` does not end the evaluation, so a later rule may
-    match too. The FIRST match is the one that decides the outcome; the later
-    ones are recorded and nothing more.
+    ``decision`` is the STRICTEST decision among the matched rules - the
+    organizers' clarification: "DECLINE > HOLD > APPROVE". When no rule
+    matches, it is the ruleset's default decision.
 
-    ``stopped`` says whether the evaluation ended early because the deciding
-    rule said to stop.
+    ``matched_rules`` is the list of EVERY rule that matched, in evaluation
+    order. A rule with ``stop: false`` does not end the evaluation, so more
+    than one rule may match.
+
+    ``reason_codes`` holds the reasons of the matched rules whose decision is
+    the winning decision - and only those. The organizers' clarification:
+    "reason_codes contains reasons only from matched rules whose decision is
+    the winning rule-engine decision, not from every matched rule." So if a
+    HOLD rule and a DECLINE rule both matched, the DECLINE wins and only the
+    DECLINE rule's reasons appear. The reasons are in evaluation order, and a
+    rule that says ``NONE`` contributes its ``NONE``.
+
+    ``freeze`` is true only when the winning decision is a DECLINE and one of
+    the DECLINE rules asked to freeze. Rule Language section 1.2: "``freeze`` -
+    Only on DECLINE rules. Not said means false."
+
+    ``stopped`` says whether the evaluation ended early because a matched rule
+    said to stop.
     """
 
     decision: Decision
-    reason: ReasonCode
+    reason_codes: tuple[ReasonCode, ...]
     freeze: bool
     matched_rule_id: str | None
     matched_rules: tuple[str, ...]
     stopped: bool
+
+    @property
+    def reason(self) -> ReasonCode:
+        """The single reason code, for the cases where there is only one.
+
+        The response carries a LIST of reason codes, so this property is only
+        a convenience for callers that know there is one - the default
+        outcome, or a ruleset where only one rule matched.
+
+        Returns:
+            The first reason code, or ``NONE`` when there is none.
+        """
+        if not self.reason_codes:
+            return ReasonCode.NONE
+        return self.reason_codes[0]
 
 
 def evaluate(ruleset: CompiledRuleset, facts: dict[str, Any]) -> MatchResult:
     """Evaluate a compiled ruleset against one event's facts.
 
     The rules are walked in evaluation order - ``(priority, id)`` ascending,
-    which :meth:`CompiledRuleset.from_rules` has already arranged. The FIRST
-    rule whose condition is true decides the outcome.
+    which :meth:`CompiledRuleset.from_rules` has already arranged.
 
-    A rule with ``stop: false`` does not end the evaluation, but it also does
-    not change the outcome: the first match is the one that is reported, and
-    the later matches are only recorded. A rule with ``stop: true`` ends the
-    evaluation, so no later rule is even looked at.
+    Every rule whose condition is true MATCHES. A rule with ``stop: true``
+    ends the evaluation there, so no later rule is even looked at. A rule with
+    ``stop: false`` does not end the evaluation, and the later rules are
+    matched too.
+
+    The matched rules decide TOGETHER: the outcome is the STRICTEST decision
+    among them, "DECLINE > HOLD > APPROVE" (the organizers' clarification).
+    The reasons that come back are the reasons of the matched rules that
+    carry the winning decision, and nothing else.
 
     A disabled rule is skipped completely: it is never evaluated, its facts are
     never read, and it can never appear in ``matched_rules``.
@@ -105,34 +149,61 @@ def evaluate(ruleset: CompiledRuleset, facts: dict[str, Any]) -> MatchResult:
         The result of the evaluation.
     """
     matched: list[str] = []
-    deciding: CompiledRule | None = None
+    matched_rules: list[CompiledRule] = []
+    stopped = False
 
     for rule in ruleset.enabled_rules():
         if not holds(rule.condition, facts):
             continue
         matched.append(rule.id)
-        if deciding is None:
-            deciding = rule
-            if rule.stop:
-                break
+        matched_rules.append(rule)
+        if rule.stop:
+            stopped = True
+            break
 
-    if deciding is None:
+    if not matched_rules:
         return MatchResult(
             decision=ruleset.default_decision,
-            reason=ruleset.default_reason,
+            reason_codes=(ruleset.default_reason,),
             freeze=False,
             matched_rule_id=None,
             matched_rules=(),
             stopped=False,
         )
 
+    decision = max(
+        (rule.outcome.decision for rule in matched_rules),
+        key=lambda candidate: candidate.severity,
+    )
+
+    # The reasons come from the matched rules that carry the WINNING decision
+    # only - not from every matched rule. (Organizers' clarification.)
+    reason_codes = tuple(
+        rule.outcome.reason for rule in matched_rules if rule.outcome.decision is decision
+    )
+
+    # "freeze - Only on DECLINE rules." So a winning HOLD never freezes, and a
+    # winning DECLINE freezes only if one of the DECLINE rules asked for it.
+    freeze = False
+    if decision is Decision.DECLINE:
+        freeze = any(
+            rule.outcome.freeze
+            for rule in matched_rules
+            if rule.outcome.decision is Decision.DECLINE
+        )
+
+    # The winning rule id is the FIRST matched rule that carries the winning
+    # decision, so that a repeated strictest rule reports the one that
+    # evaluated first.
+    winner = next(rule for rule in matched_rules if rule.outcome.decision is decision)
+
     return MatchResult(
-        decision=deciding.outcome.decision,
-        reason=deciding.outcome.reason,
-        freeze=deciding.outcome.freeze,
-        matched_rule_id=deciding.id,
+        decision=decision,
+        reason_codes=reason_codes,
+        freeze=freeze,
+        matched_rule_id=winner.id,
         matched_rules=tuple(matched),
-        stopped=deciding.stop,
+        stopped=stopped,
     )
 
 

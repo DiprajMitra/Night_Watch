@@ -134,6 +134,24 @@ more or the account has already sent 1 or more outgoing payments…"* — and **
 compile to the identical tree.** That equivalence is the single most important test
 in the repository.
 
+#### When more than one rule matches
+
+The ruleset is not a chain of if/else. Every rule whose condition is true
+**matches**, and the matched rules decide *together*:
+
+* The outcome is the **strictest** decision among them — `DECLINE > HOLD > APPROVE`.
+  So a matched `HOLD` rule never softens a matched `DECLINE` rule, and the order of
+  the rules in the ruleset does not change the answer. `priority` decides which rule is
+  *reported* first, not which decision wins.
+* `reason_codes` carries the reasons of the matched rules that hold the **winning**
+  decision, and nothing else. A matched `HOLD` rule's reason is not reported when a
+  `DECLINE` wins; two matched `DECLINE` rules contribute both reasons.
+* `matched_rules` still lists **every** rule that matched, in evaluation order.
+* `stop` is the exception: a rule with `"stop": true` ends the evaluation when it
+  matches, so it is the only matched rule and nothing later can change the answer.
+* `freeze` comes only from a `DECLINE` — a matched `HOLD` rule never freezes the
+  account, even if its text asked to.
+
 ### 2. The delivery is messy, and the money is real
 
 Events arrive out of order, duplicated, late, or never. Each night is a sequence
@@ -142,7 +160,11 @@ Events arrive out of order, duplicated, late, or never. Each night is a sequence
 * **Gap timeout.** A missing event is waited for `gap_timeout_ms`, then skipped and
   the night continues.
 * **Idempotency.** The same `seq` twice returns the byte-identical stored response
-  and does not move money twice. The same `seq` with a *different* payload is
+  and does not move money twice. A duplicate is the same `session_id`, `seq` and
+  payload — `received_at` is excluded from that comparison, because the network
+  delays it differently on each delivery and it carries no order. The replay returns
+  the *first* response verbatim, even if a `RULES_UPDATE` changed the ruleset in
+  between. The same `seq` with a genuinely *different* payload is
   `409 PAYLOAD_MISMATCH`.
 * **The ledger.** `APPROVE` debits, `HOLD` **reserves** the amount (lowering the
   available balance until an analyst decides), `DECLINE` changes nothing. Money

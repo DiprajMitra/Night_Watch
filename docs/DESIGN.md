@@ -6,6 +6,22 @@ This document is the single source of truth for the implementation. Every module
 built against this contract. When in doubt, the PDF problem pack wins; where the pack is
 ambiguous, the resolved reading is recorded here with its rationale.
 
+### Resolutions from the organizers' clarifications
+
+The organizers answered three questions about the pack. Each answer resolves an ambiguity
+the PDF leaves open, so each is treated as part of the pack itself. The clarifications are
+quoted verbatim; the sections that implement them are named.
+
+| # | Clarification (verbatim) | Resolved reading | Where |
+|---|---|---|---|
+| 1 | *"The rule engine chooses the strictest decision among the matched rules: DECLINE > HOLD > APPROVE."* | The engine is **strictest-wins**, not first-match-wins. Every matched rule votes; the strictest decision among them is the outcome. A matching `stop: true` rule ends the evaluation, so it is the only voter. | §3, §4, §5 |
+| 2 | *"reason_codes contains reasons only from matched rules whose decision is the winning rule-engine decision, not from every matched rule."* | `reason_codes` is **filtered by the winning decision**. `matched_rules` is **not** — it still lists every matched rule id. | §3, §14 |
+| 3 | *"A duplicate has the same session_id, seq, and payload, except that received_at may differ."* | The event's identity **excludes `received_at`** (and any field the pack does not define). A duplicate replays the stored response verbatim, even if the ruleset changed since. | §9 |
+
+Clarification 1 is the one that changes the engine's shape, and the one that would cost
+the most marks if we got it wrong: first-match-wins and strictest-wins disagree on
+**every** event where two rules match, and one wrong answer cascades through the night.
+
 ---
 
 ## 0. What we are building
@@ -142,16 +158,54 @@ Fields not listed in the pack may appear on any event. **Ignore them.**
 
 * `decision` — `APPROVE`/`HOLD`/`DECLINE` for money-out events; `APPROVE` for money-in;
   `ACK` for everything else.
-* `reason_codes` — from the matched rules, or one system code from the pipeline.
-  `["NONE"]` when there is nothing to report.
-* `matched_rules` — rule ids in evaluation order. `[]` if no rule matched or none were
-  evaluated.
+* `reason_codes` — **the reasons of the matched rules whose decision is the winning
+  rule-engine decision, and no others.** The organizers' clarification, verbatim:
+  *"reason_codes contains reasons only from matched rules whose decision is the winning
+  rule-engine decision, not from every matched rule."* A pipeline system code
+  (`ACCOUNT_FROZEN`, `INSUFFICIENT_FUNDS`, `HOLD_CAPACITY_EXCEEDED`) replaces the list
+  entirely. `["NONE"]` when there is nothing to report.
+* `matched_rules` — **every** rule id that matched, in evaluation order. `[]` if no
+  rule matched or none were evaluated. This is not filtered by the winning decision —
+  only `reason_codes` is.
 * `actions` — `[]`, or one `FREEZE` action:
   `{"type":"FREEZE","account_id":"A-113"}`.
 * `balance_after` — available balance of `account_id` after this event. **Money events
   only**; omit otherwise.
 * `facts` — see §6. Money events only.
 * `explanation` — human-readable. **Required on every money event.** Not scored.
+
+### How several matched rules combine
+
+This is the part the Rule Language PDF does not spell out, and the organizers
+clarified it. Verbatim:
+
+> **Several matched rules** — The rule engine chooses the strictest decision among the
+> matched rules: DECLINE > HOLD > APPROVE.
+
+So the engine is **not** first-match-wins. The rules that match decide *together*:
+
+| Situation | `decision` | `reason_codes` | `matched_rules` |
+|---|---|---|---|
+| No rule matched | the ruleset's `default.decision` | `[default.reason]` | `[]` |
+| One rule matched | that rule's decision | that rule's reason | `[that rule]` |
+| A HOLD and a DECLINE matched | `DECLINE` | the DECLINE rule's reason only | **both** ids |
+| Two DECLINE rules matched | `DECLINE` | **both** reasons, in evaluation order | both ids |
+| A HOLD and an APPROVE matched | `HOLD` | the HOLD rule's reason only | both ids |
+
+Three consequences worth stating outright, because each one is a way to lose marks:
+
+1. **The order of the rules does not change the outcome** — only which rule is
+   *reported* first. A DECLINE at priority 50 still beats a HOLD at priority 10.
+   `priority` decides the evaluation *order* and the order of `matched_rules` and of
+   `reason_codes`; it does not decide the outcome.
+2. **`stop` still ends the evaluation.** Rule Language §1.2: *"If this rule **matches**,
+   no later rule is evaluated."* So a matching `stop: true` rule is the whole answer —
+   a later rule never gets a vote and cannot make the outcome stricter. This is the
+   one place where "the strictest wins" does not apply, because there is only ever one
+   matched rule.
+3. **`freeze` comes only from a DECLINE.** Rule Language §1.2: *"Only on DECLINE
+   rules. Not said means false."* A winning HOLD never freezes, and a winning DECLINE
+   freezes only if one of the DECLINE rules asked for it.
 
 ### Every non-money event
 
@@ -209,6 +263,17 @@ condition, outcome and stop flag live inside `text`.
 * `enabled: false` → the rule is skipped **completely** (its facts are not read and do not
   appear in the `facts` map).
 * `default` — used when no rule matches.
+
+**When more than one rule matches, they decide together.** The organizers clarified
+this: *"The rule engine chooses the strictest decision among the matched rules: DECLINE
+> HOLD > APPROVE."* So the outcome is the strictest decision among the matched rules,
+**not** the first rule's decision. See §3, "How several matched rules combine", for the
+full table and for how `reason_codes` is filtered by the winning decision.
+
+`stop` — Rule Language §1.2: *"If this rule **matches**, no later rule is evaluated. A
+stop rule that does not match has no effect. Always said."* So a matching stop rule is
+the whole answer: it is the only matched rule, and no later rule can make the outcome
+stricter.
 
 ### Compiled rule shape (our internal representation)
 
@@ -333,12 +398,18 @@ produces a response ends the pipeline, **except steps 5–7 always follow step 4
 1. **Money coming in.** Credit the amount; respond `APPROVE` with `["NONE"]`. No rules.
 2. **Frozen account.** `account_id` is frozen → `DECLINE` with `["ACCOUNT_FROZEN"]`.
 3. **Funds.** Available balance lower than amount → `DECLINE` with `["INSUFFICIENT_FUNDS"]`.
-4. **Rule engine.** Evaluate the live ruleset.
+4. **Rule engine.** Evaluate the live ruleset. The matched rules decide **together**: the
+   decision is the **strictest** among them (`DECLINE > HOLD > APPROVE`), and
+   `reason_codes` holds the reasons of the matched rules carrying that winning
+   decision. `matched_rules` holds every matched rule id, in evaluation order. See §3,
+   "How several matched rules combine".
 5. **Hold capacity.** If the decision is `HOLD` and this hour's capacity is used up: the
    decision becomes `APPROVE` and `reason_codes` becomes `["HOLD_CAPACITY_EXCEEDED"]`.
    `matched_rules` does **not** change.
-6. **Freeze.** If the final decision is `DECLINE` **and** any matched rule had
+6. **Freeze.** If the final decision is `DECLINE` **and** any matched **DECLINE** rule had
    `"freeze": true`: `actions` = `[{"type":"FREEZE","account_id":"<account_id>"}]`.
+   A matched `HOLD` rule never freezes, even if it asked to — `"freeze"` is *"Only on
+   DECLINE rules."*
 7. **Apply and store.** Apply the money effect, set `balance_after`, store the response
    under its `seq`.
 
@@ -689,6 +760,29 @@ SessionState:
 * Money is applied exactly once per seq. The response is stored **after** the money effect
   is applied, atomically with the state mutation.
 
+**What counts as a duplicate.** The organizers clarified it: *"A duplicate has the same
+session_id, seq, and payload, except that received_at may differ."* So the identity of
+an event is:
+
+| Part of the event | Part of the identity? |
+|---|---|
+| `session_id` | Yes |
+| `seq` | Yes |
+| The payload — every other field the pack defines | Yes |
+| `received_at` | **No** — it may differ between two deliveries |
+| Any field the pack does not define | **No** — "Fields that are not listed in this document may appear on any event. Ignore them." |
+
+`received_at` is excluded because Problem Statement §7.2 says it is *"delayed by the
+network by different amounts, so it has **no order**"* and *"No rule and no pipeline step
+uses it."* A network that re-delivers an event five minutes later must still get the
+stored response, not a `PAYLOAD_MISMATCH`.
+
+The consequence that matters for grading: **a duplicate is answered with exactly the
+response that seq got the first time, even if the rules have changed since.** The
+replay reads the stored response; it does not re-run the pipeline and it does not
+re-read the live ruleset. A `RULES_UPDATE` between the two deliveries must not change
+the replayed answer.
+
 ---
 
 ## 10. Concurrency and isolation
@@ -863,6 +957,17 @@ money effect is invisible in the response.
 **System codes (set by the pipeline, never by rules):** `ACCOUNT_FROZEN`,
 `INSUFFICIENT_FUNDS`, `HOLD_CAPACITY_EXCEEDED`.
 
+**Which reasons appear.** The `reason_codes` list is not "every reason any matched rule
+carried". It is **the reasons of the matched rules whose decision is the winning
+rule-engine decision** — the organizers' clarification, verbatim: *"reason_codes contains
+reasons only from matched rules whose decision is the winning rule-engine decision, not
+from every matched rule."*
+
+So when a HOLD rule and a DECLINE rule both match, the DECLINE wins and `reason_codes`
+holds only the DECLINE rule's reason. When two DECLINE rules match, both reasons appear,
+in evaluation order. The list is empty only when no rule matched — in which case the
+ruleset's `default.reason` is used, which is `NONE` in practice.
+
 ---
 
 ## 15. Module map
@@ -915,6 +1020,9 @@ src/nightwatch/
 | Out-of-order delivery changes `ts` ordering | `ts` is strictly increasing with `seq`, so **buffering by `seq` also orders `ts`**. Use `seq` order for history, not arrival order |
 | GitHub repo made public too early | The rulebook: keep private until 10:00 PM, public by 10:05 PM. Automate with a scheduled toggle, not a manual click at 10:02 PM |
 | Deployment URL changes at the last minute | Submit the final URL and **verify it 5 minutes before the deadline** |
+| Two rules match and we report the first one's reason | The engine is **strictest-wins**, and `reason_codes` carries only the reasons of the matched rules that share the winning decision. Unit-tested in `tests/unit/test_engine.py` |
+| A `stop` rule is treated as just another vote | A matching `stop: true` rule ends the evaluation; later rules are never evaluated, so they cannot change the outcome |
+| A duplicate is rejected as `PAYLOAD_MISMATCH` because `received_at` moved | The identity hash **excludes `received_at`** (and any field the pack does not define). A duplicate replays the stored response verbatim |
 
 ---
 

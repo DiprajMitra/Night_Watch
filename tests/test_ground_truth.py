@@ -15,6 +15,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from nightwatch.compile.compiler import compile_ruleset
+from nightwatch.core.engine import evaluate
+from nightwatch.core.types import Decision
 from tests.fixtures import night0
 from tests.fixtures.expected_facts_seq6 import EXPECTED_FACTS_SEQ6
 
@@ -257,6 +260,71 @@ def test_non_money_events_get_the_plain_ack() -> None:
     plain_ack = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
     for seq in (1, 2, 3, 4, 5, 7):
         assert night0.expected_response(seq) == plain_ack
+
+
+def test_the_engine_reproduces_the_packs_own_seq_6_answer() -> None:
+    """The real engine, on the pack's ruleset and the pack's facts, gives the pack's answer.
+
+    This is the one test that ties the strictest-wins engine to the
+    authoritative source. Night 0 seq 6 is a TRANSFER of 15000 Taka:
+
+    * R-ATO-02 (priority 10, DECLINE, stop) needs ``event.amount >= 50000`` OR
+      ``f.out_count_10m >= 1``. The amount is 15000 and the count is 0, so the
+      ``any`` is false and **R-ATO-02 does not match**.
+    * R-ATO-03 (priority 20, HOLD) needs ``f.failed_logins_45m >= 2`` AND
+      ``f.mins_since_sim_swap <= 60``. The facts are 2 and 15, so **R-ATO-03
+      matches**.
+
+    So exactly one rule matches, and the pack expects ``HOLD`` with
+    ``["ACCOUNT_TAKEOVER"]`` and ``["R-ATO-03"]``. Both first-match-wins and
+    strictest-wins give that answer here, which is exactly why this test is
+    NOT enough on its own - it proves the engine reproduces the pack, and
+    ``tests/unit/test_engine.py`` proves the engine combines rules the way
+    the organizers clarified.
+    """
+    ruleset = compile_ruleset(night0.ruleset_R2())
+    facts = {
+        "f.mins_since_sim_swap": 15,
+        "counterparty.is_new": True,
+        "f.out_count_10m": 0,
+        "f.failed_logins_45m": 2,
+        "event.amount": 15000,
+    }
+
+    result = evaluate(ruleset, facts)
+
+    assert result.decision is Decision.HOLD
+    assert [str(code) for code in result.reason_codes] == ["ACCOUNT_TAKEOVER"]
+    assert list(result.matched_rules) == ["R-ATO-03"]
+    assert result.freeze is False
+
+
+def test_r_ato_02_does_not_match_seq_6() -> None:
+    """The pack's own rules show why seq 6 is a HOLD and not a DECLINE.
+
+    R-ATO-02 is a DECLINE with ``stop: true``. If it matched, the evaluation
+    would end there and R-ATO-03 would never be evaluated - so the answer
+    would be a DECLINE and a freeze. The amount (15000) is below the 50000
+    threshold and the outgoing count (0) is below 1, so the ``any`` is false
+    and R-ATO-02 is correctly skipped.
+
+    This test is here because the failure mode is silent: a compiler that
+    mis-reads the ``any`` as an ``all`` would flip this event from HOLD to
+    DECLINE, and the pack's expected answer would no longer match.
+    """
+    ruleset = compile_ruleset(night0.ruleset_R2())
+    facts = {
+        "f.mins_since_sim_swap": 15,
+        "counterparty.is_new": True,
+        "f.out_count_10m": 0,
+        "f.failed_logins_45m": 2,
+        "event.amount": 15000,
+    }
+
+    result = evaluate(ruleset, facts)
+
+    assert "R-ATO-02" not in result.matched_rules
+    assert result.stopped is False
 
 
 def test_the_two_rulesets_are_the_ones_the_pack_sends() -> None:

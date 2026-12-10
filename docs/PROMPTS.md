@@ -53,6 +53,31 @@ submitted beats one that is perfect.
   a repo "created after 6:00 PM with regular commits" and a commit hash — the history
   has to look like a real project.
 
+### The three organizer clarifications — READ THESE FIRST
+
+The organizers answered three questions about the pack. **These are part of the pack**
+and they override anything the PDF leaves ambiguous. They are recorded in `DESIGN.md`
+under "Resolutions from the organizers' clarifications".
+
+1. **Several matched rules.** *"The rule engine chooses the strictest decision among
+   the matched rules: DECLINE > HOLD > APPROVE."*
+   → The engine is **strictest-wins**, NOT first-match-wins. Every matched rule votes
+   and the strictest decision among them is the outcome. A matching rule with
+   `stop: true` ends the evaluation, so it is the only voter.
+2. **`reason_codes`.** *"reason_codes contains reasons only from matched rules whose
+   decision is the winning rule-engine decision, not from every matched rule."*
+   → `reason_codes` is **filtered by the winning decision**. `matched_rules` is **not** —
+   it still lists every matched rule id, in evaluation order.
+3. **Duplicate deliveries.** *"A duplicate has the same session_id, seq, and payload,
+   except that received_at may differ."*
+   → The event's identity **excludes `received_at`** and excludes any field the pack
+   does not define. A duplicate replays the stored response **verbatim**, even if a
+   `RULES_UPDATE` changed the ruleset since.
+
+Clarification 1 is the most expensive one to get wrong: first-match-wins and
+strictest-wins disagree on **every** event where two rules match, and one wrong answer
+cascades through the whole night.
+
 ---
 
 ## Prompt 0 — Repo hygiene and ground truth (do this first)
@@ -382,14 +407,28 @@ src/nightwatch/compile/compiler.py
 
 src/nightwatch/core/engine.py
   - evaluate(ruleset, facts) -> MatchResult
-  - Evaluate rules in (priority, id) order. The FIRST rule whose condition is true
-    wins. Return its decision, reason, freeze flag, stop flag and its id.
-  - stop means "no later rule is evaluated". If the matched rule does not stop,
-    evaluation continues - but only the first match is reported.
-  - IMPORTANT, re-read Rule Language section 1.2 and the Night 0 expectation: a rule
-    with stop=false does NOT change the outcome of the matched rule; it only means
-    evaluation continues. matched_rules is the list of rules that matched, in
+  - Evaluate rules in (priority, id) order. EVERY rule whose condition is true MATCHES.
+  - THE MATCHED RULES DECIDE TOGETHER (organizers' clarification, verbatim): "The rule
+    engine chooses the strictest decision among the matched rules: DECLINE > HOLD >
+    APPROVE." So the outcome is the STRICTEST decision among the matched rules - it is
+    NOT the first rule's decision. This is the single most important line in this file.
+  - Return the winning decision, the reason codes, the freeze flag, the stop flag and
+    the winning rule's id.
+  - The REASON CODES are filtered by the winning decision (organizers' clarification,
+    verbatim): "reason_codes contains reasons only from matched rules whose decision is
+    the winning rule-engine decision, not from every matched rule." So if a HOLD rule
+    and a DECLINE rule both matched, only the DECLINE rule's reason appears. If two
+    DECLINE rules matched, both reasons appear, in evaluation order.
+  - matched_rules is NOT filtered: it is the list of EVERY rule that matched, in
     evaluation order.
+  - stop means "no later rule is evaluated". If the matched rule stops, the evaluation
+    ends there, so it is the only matched rule and nothing later can change the
+    outcome.
+  - freeze comes ONLY from a DECLINE: Rule Language 1.2 says freeze is "Only on DECLINE
+    rules". A matched HOLD rule never freezes, even if it asked to. A winning DECLINE
+    freezes if any of the DECLINE rules that matched asked for it.
+  - When no rule matches, the result carries the ruleset's default decision and default
+    reason, with an empty matched_rules and a null matched_rule_id.
 
 Tests (tests/unit/test_compiler.py):
 - THE GROUND TRUTH: compile Night 0's R-ATO-02 (R-2 wording) and R-ATO-03 and assert
@@ -402,6 +441,17 @@ Tests (tests/unit/test_compiler.py):
   disjunction, boundaries, lists, quoted strings, enums, booleans, is_missing.
 - Tests that a nonsense rule raises CompilationError, not a silently wrong tree.
 - A test that the compiler never returns a keyword outside the registry table.
+- THE ENGINE'S COMBINATION RULES (write them in tests/unit/test_engine.py, and read
+  DESIGN.md section 3, "How several matched rules combine" first):
+  - a matched HOLD and a matched DECLINE give DECLINE, with ONLY the DECLINE rule's
+    reason in reason_codes, and BOTH rule ids in matched_rules;
+  - two matched DECLINE rules give DECLINE with BOTH reasons, in evaluation order;
+  - a matched HOLD and a matched APPROVE give HOLD, with only the HOLD rule's reason;
+  - swapping the priorities of the HOLD rule and the DECLINE rule does NOT change the
+    outcome - the order decides which rule is reported first, not which decision wins;
+  - a matching rule with stop=true ends the evaluation, so a later, stricter rule is
+    never evaluated and cannot change the outcome;
+  - a matched HOLD rule that asks to freeze the account does NOT freeze it.
 
 Then run `make check`. Then commit:
 `feat(compile): deterministic English to condition-tree compiler`.
@@ -444,13 +494,22 @@ src/nightwatch/core/pipeline.py
   - Step 1 money in -> credit, APPROVE, ["NONE"], no rules.
   - Step 2 frozen -> DECLINE ["ACCOUNT_FROZEN"], matched_rules [], actions [].
   - Step 3 insufficient -> DECLINE ["INSUFFICIENT_FUNDS"], matched_rules [], actions [].
-  - Step 4 evaluate the live ruleset.
+  - Step 4 evaluate the live ruleset. THE MATCHED RULES DECIDE TOGETHER (organizers'
+    clarification, verbatim): "The rule engine chooses the strictest decision among the
+    matched rules: DECLINE > HOLD > APPROVE." So the decision is the STRICTEST decision
+    among the matched rules - NOT the first rule's decision. And: "reason_codes contains
+    reasons only from matched rules whose decision is the winning rule-engine decision,
+    not from every matched rule." So reason_codes holds only the reasons of the matched
+    rules that carry the WINNING decision, while matched_rules still lists EVERY matched
+    rule id in evaluation order.
   - Step 5 hold capacity: if decision is HOLD and holds_used_by_hour[dhaka_hour] >=
     hold_capacity_per_hour, the decision becomes APPROVE and reason_codes becomes
     ["HOLD_CAPACITY_EXCEEDED"]; matched_rules does NOT change. Only final HOLDs consume
     capacity.
-  - Step 6 freeze: if the final decision is DECLINE and the matched rule had
-    freeze=true, actions = [{"type":"FREEZE","account_id": account_id}].
+  - Step 6 freeze: if the final decision is DECLINE and any matched DECLINE rule had
+    freeze=true, actions = [{"type":"FREEZE","account_id": account_id}]. A matched HOLD
+    rule NEVER freezes, even if it asked to - Rule Language 1.2 says freeze is "Only on
+    DECLINE rules".
   - Step 7 apply the money effect, set balance_after, store the response.
   - Money-out events: APPROVE debits, HOLD reserves (and lowers the available balance),
     DECLINE does nothing.
@@ -466,8 +525,16 @@ src/nightwatch/core/ordering.py
     IDEMPOTENT replay: return the stored response verbatim, do not re-apply money.
   - An event with seq < next_expected_seq that we have NOT processed is STALE_SEQ.
   - An event with a seq we already have but a DIFFERENT canonical payload is
-    PAYLOAD_MISMATCH. Canonicalise by hashing the event body EXCLUDING received_at
-    (the network may vary it) and excluding unknown extra fields.
+    PAYLOAD_MISMATCH.
+  - THE IDENTITY OF AN EVENT (organizers' clarification, verbatim): "A duplicate has the
+    same session_id, seq, and payload, except that received_at may differ." So the
+    canonical payload is the event's fields MINUS received_at, and minus any field the
+    pack does not define ("Fields that are not listed in this document may appear on any
+    event. Ignore them."). received_at is excluded because Problem Statement 7.2 says it
+    "has no order" and "No rule and no pipeline step uses it".
+  - A REPLAY MUST NOT RE-RUN THE PIPELINE. Problem Statement 6: "Answer a duplicate with
+    exactly the response you gave that seq the first time, even if the rules have
+    changed since." Return the stored response verbatim - do not re-evaluate the ruleset.
   - An event with seq > next_expected_seq is BUFFERED in pending.
   - After accepting an event, drain pending while pending[next_expected_seq] exists.
   - GAP TIMEOUT: after buffering, wait up to config.gap_timeout_ms for
@@ -495,8 +562,22 @@ Tests (tests/unit/test_state.py, test_ordering.py, test_pipeline.py):
 - Out-of-order: deliver seq 4 before seq 3 and get the same answers as in-order.
 - Idempotency: deliver the same seq twice, get identical bodies, and the balance
   changed only once.
+- A duplicate whose received_at DIFFERS is still a duplicate, not a PAYLOAD_MISMATCH.
+- A duplicate is answered with the FIRST response even after a RULES_UPDATE changed the
+  ruleset - the replay must not re-run the pipeline.
 - PAYLOAD_MISMATCH on the same seq with a changed amount.
 - STALE_SEQ for an event behind next_expected_seq that was never processed.
+- STRICTEST WINS: a matched HOLD and a matched DECLINE give DECLINE, and reason_codes
+  holds ONLY the DECLINE rule's reason while matched_rules holds both ids.
+- STRICTEST WINS: two matched DECLINE rules give DECLINE with BOTH reasons, in
+  evaluation order.
+- STRICTEST WINS: a matched HOLD and a matched APPROVE give HOLD, with only the HOLD
+  rule's reason.
+- STRICTEST WINS: the ORDER of the rules does not change the outcome - swapping the
+  priorities of the HOLD rule and the DECLINE rule still gives DECLINE.
+- A matching rule with stop=true ends the evaluation, so a later, stricter rule is
+  never evaluated and cannot change the outcome.
+- A matched HOLD rule that asks to freeze the account does NOT freeze it.
 - Hold capacity: the (hold_capacity_per_hour + 1)-th HOLD in one Dhaka hour becomes
   APPROVE with ["HOLD_CAPACITY_EXCEEDED"]; a HOLD in a different hour is unaffected;
   capacity does not come back when an analyst resolves a hold.
@@ -569,6 +650,15 @@ src/nightwatch/api/app.py
     reaching the rule engine gets the ruleset default.
   - Money-event response body: decision, reason_codes, matched_rules, actions,
     balance_after, facts, explanation.
+  - reason_codes is a LIST, and it is FILTERED BY THE WINNING DECISION (organizers'
+    clarification, verbatim): "reason_codes contains reasons only from matched rules
+    whose decision is the winning rule-engine decision, not from every matched rule."
+    So if a HOLD rule and a DECLINE rule both matched, reason_codes holds ONLY the
+    DECLINE rule's reason. matched_rules is NOT filtered - it holds EVERY matched rule
+    id, in evaluation order.
+  - The decision itself is the STRICTEST among the matched rules, "DECLINE > HOLD >
+    APPROVE" - see DESIGN.md section 3, "How several matched rules combine". Do NOT
+    implement first-match-wins.
   - Non-money-event response body is EXACTLY:
       {"decision":"ACK","reason_codes":["NONE"],"matched_rules":[],"actions":[]}
   - facts: exactly the built-in facts and features read by the ENABLED rules of the
@@ -628,6 +718,11 @@ src/nightwatch/main.py
 - Unknown session -> 400 UNKNOWN_SESSION.
 - Unknown account -> 400 UNKNOWN_ACCOUNT.
 - Same seq, different amount -> 409 PAYLOAD_MISMATCH.
+- Same seq, same payload but a DIFFERENT received_at -> 200, with the FIRST response
+  verbatim (organizers' clarification: "A duplicate has the same session_id, seq, and
+  payload, except that received_at may differ.").
+- A duplicate arriving AFTER a RULES_UPDATE still gets the FIRST response, byte for
+  byte - the replay must not re-run the pipeline.
 - A seq behind next_expected_seq that was skipped -> 409 STALE_SEQ.
 - A RULES_UPDATE whose English cannot be compiled -> 422 COMPILATION_FAILED, and the
   previous ruleset stays in force.
@@ -746,6 +841,11 @@ short, do 1, 2, 5, 6 and skip 3 and 4 - a working service beats a hardened one.
    - The tech stack with a one-line reason for each choice.
    - A plain-language section on how the English rules are compiled, with the two
      Night 0 rules and their compiled forms side by side.
+   - A short section on how SEVERAL matched rules combine, in plain language: the
+     strictest decision wins (DECLINE > HOLD > APPROVE), the reasons are the ones
+     belonging to the winning decision, and matched_rules still lists every match.
+     This is the kind of detail a judge reads for - it shows the rule engine was
+     designed, not guessed.
    - A section on the scoring dimensions and which part of the code serves each.
    - A section on the hosting decision and why the service must not be serverless or
      sleep. Be honest about the spin-down tradeoff if the chosen host can sleep.
@@ -844,11 +944,20 @@ later event. These four additions attack exactly that, in priority order.
    against a fresh service instance, and diff every field of every response.
    - Assert decisions and consequences are IDENTICAL across all permitted orderings
      - that is the point of the out-of-order and idempotency dimensions.
+   - CRITICAL, because the rules can be PERMUTED as well as the deliveries: the
+     decision must NOT depend on the ORDER of the rules in the ruleset. Build the
+     same ruleset with the priorities swapped (or the rules listed in a different
+     order) and assert the decision, reason_codes and money effect are IDENTICAL.
+     The outcome is the STRICTEST decision among the matched rules - "DECLINE > HOLD >
+     APPROVE" - so a DECLINE at priority 50 still beats a HOLD at priority 10. If the
+     engine is first-match-wins, this assertion FAILS, which is exactly why it is
+     here.
    - The facts map may legitimately differ per event (a window that includes the
      current event depends on arrival order), so compare facts only where the spec
      makes them order-independent, and document in the test why the others differ.
    - Replaying the same delivery twice returns the identical response and does NOT
-     double-apply the money movement (idempotency).
+     double-apply the money movement (idempotency). The replay must also survive a
+     changed received_at and a RULES_UPDATE in between.
    - A stale sequence is rejected with 409 STALE_SEQ; a replayed seq with a
      different payload is rejected with 409 PAYLOAD_MISMATCH.
    At minimum run three orderings: the canonical wave, its reverse, and one fully
