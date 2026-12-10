@@ -15,25 +15,75 @@ and that state must survive for the whole 48-hour evaluation window.
 | Cloudflare Workers / AWS Lambda | **No.** Same reason. |
 | **Render (free)** | **No.** Spins down after **15 minutes without inbound traffic**; restart takes **~1 minute**. The spin-down wipes in-memory session state and the cold start blows the 8-second per-request budget. |
 | Fly.io (free) | **Not free.** The free allowance is effectively gone for new orgs; an always-on VM is ~USD 2.19/month. |
+| Oracle Cloud Always Free | **Unavailable.** The always-free signup tier is closed to new signups. |
+| **Koyeb (free, scale-to-zero OFF)** | **Yes.** A real container, not a function. 1 vCPU / 512 MB / 2000 MB disk, Docker supported, own HTTPS hostname. Disable scale-to-zero or it behaves like Render free. |
 | **A persistent VM** | **Yes.** This is the target. |
 
-## Recommended: Oracle Cloud Always Free + Docker + Caddy
+## Recommended: Koyeb free tier (scale-to-zero OFF) + Docker
 
-Oracle's Always Free tier gives an Ampere A1 `VM.Standard.A1.Flex` instance with
-2 OCPU / 12 GB RAM — more than enough, and it is a real VM that stays up.
+Koyeb's free tier runs a **real container**, not a serverless function: 1 vCPU /
+512 MB RAM / 2000 MB disk, Docker support, and an automatic public HTTPS hostname.
+That is enough for this workload.
 
-Caddy sits in front and obtains a free, automatically-renewed Let's Encrypt
-certificate, which is what makes the URL a permanent public HTTPS URL rather than an
-expiring tunnel.
+**The one setting that decides whether it works: scale-to-zero must be OFF.**
+A sleeping instance loses every session's state, and its cold start threatens the
+8-second per-request budget. This is exactly what disqualifies Render free.
+
+### 1. Create the service
+
+1. Sign up at <https://www.koyeb.com/> (GitHub or Google sign-in).
+2. **Create a service → Docker**.
+3. Image: `docker.io/<you>/nightwatch:latest` (see below for building it).
+4. Port **8000**, protocol **HTTP**.
+5. Instance count: **1**.
+6. **Scale to zero: OFF.**
+7. Health check path: `/health`.
+
+### 2. Build and push the image
+
+```bash
+docker build -t docker.io/<you>/nightwatch:latest .
+docker login
+docker push docker.io/<you>/nightwatch:latest
+```
+
+### 3. Environment
+
+```
+NIGHTWATCH_ENV=production
+NIGHTWATCH_WORKERS=1
+NIGHTWATCH_SESSION_TTL_SECONDS=172800
+NIGHTWATCH_MAX_BODY_BYTES=262144
+NIGHTWATCH_MAX_CONCURRENT_REQUESTS=64
+NIGHTWATCH_RATE_LIMIT_PER_MINUTE=120
+```
+
+### 4. Verify
+
+```bash
+curl -s https://<your-koyeb-hostname>/health
+# {"status":"ok"}
+./scripts/smoke_test.sh https://<your-koyeb-hostname>
+```
+
+The smoke test replays the whole practice night against the live URL and fails loudly
+on any mismatch. **Run it before every submission and before going to bed.**
+
+Then confirm the host does not sleep: curl `/health`, wait 20 minutes, curl again.
+A slow second response means scale-to-zero is still on.
+
+## Alternative: a persistent VM + Docker + Caddy
+
+If you have access to a real VM (a free account elsewhere, a small paid droplet,
+or a Raspberry Pi at home), Caddy in front obtains a free, automatically-renewed
+Let's Encrypt certificate, which is what makes the URL a permanent public HTTPS URL
+rather than an expiring tunnel.
 
 ### 1. Provision the VM
 
-1. Sign up at <https://www.oracle.com/cloud/free/> (a card is required but nothing is
-   charged for Always Free resources).
-2. Create an instance: **Ampere**, **VM.Standard.A1.Flex**, 2 OCPU, 12 GB RAM,
-   Ubuntu 22.04 or 24.04.
-3. Add your SSH public key. Note the public IP.
-4. Open the firewall: allow **TCP 22** (SSH) and **TCP 80 + 443** (HTTP/HTTPS for
+1. Create a Linux VM (Ubuntu 22.04 or 24.04) with Docker installed.
+2. Add your SSH public key. Note the public IP.
+3. Open the firewall: allow **TCP 22** (SSH) and **TCP 80 + 443** (HTTP/HTTPS for
    Caddy). Nothing else needs to be open.
 
 ### 2. Point a domain at the VM
@@ -74,11 +124,16 @@ on any mismatch. **Run it before every submission and before going to bed.**
 
 | Platform | Notes |
 |---|---|
+| **Koyeb (free)** | The recommended free target. 1 vCPU / 512 MB / 2000 MB disk, Docker, own HTTPS hostname. **Turn scale-to-zero off.** |
 | **Fly.io** | A real VM, not a function. Set `min_machines_running = 1` — a machine that scales to zero loses all session state on wake. Not free for new orgs. |
-| **Render** | `deploy/render.yaml` exists, but see below. The free plan sleeps; only the paid plan is resident. |
+| **Render (paid Starter)** | `deploy/render.yaml` exists for this case — set `plan: starter`. Always on, no spin-down. $7/mo. |
 | **Railway** | Container platform, not serverless. Needs a card on the free tier. |
 | **DigitalOcean / Hetzner** | A small paid droplet is the most predictable option — roughly USD 4/month. |
-| **Raspberry Pi at home** | Works, but needs a port forward and a stable home IP. Do not use this if the ISP blocks inbound traffic. |
+| **Raspberry Pi at home** | Genuinely free and genuinely always-on. Needs a port forward and a stable home IP. Do not use this if the ISP blocks inbound traffic. |
+
+> If you cannot get free access to a persistent host at all, a one-off **$4
+> DigitalOcean droplet** is far cheaper than the risk of a sleeping host zeroing
+> your score. Budget that as a legitimate cost of the entry.
 
 ### Why Render's free tier does not work here
 

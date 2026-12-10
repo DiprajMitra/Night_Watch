@@ -711,6 +711,7 @@ that sleeps.
 | **Vercel + Docker** | Container runtime is beta and runs as a Vercel Function — same stateless model. | **No** |
 | **Render (free)** | Spins down after **15 minutes without inbound traffic**; wake takes **~1 minute**. 750 instance-hours/month per workspace. | **No — see below** |
 | **Fly.io (free)** | Free tier now only grants a 7-day trial / $1 credit for new orgs; always-on VMs start ~$2.19/mo. | **Not free** |
+| **Koyeb (free)** | 1 vCPU / 512 MB / 2000 MB disk. Supports Docker and scale-to-zero — **turn scale-to-zero OFF**. | **Conditional** |
 | **A persistent VM** | Always on, in-memory state intact. | **Yes** |
 
 **Why Render is specifically disqualified**, even though it is otherwise a good host:
@@ -733,15 +734,16 @@ that sleeps.
 > (see §10.2) — which costs you the 8-second budget and a lot of build time you do
 > not have.
 
-**The target: a persistent VM.**
+**The target: a persistent VM (or a container service that never sleeps).**
 
 | Option | Cost | Notes |
 |---|---|---|
-| **Oracle Cloud Always Free** — Ampere A1 `VM.Standard.A1.Flex`, 2 OCPU / 12 GB | Free, forever | Best free option. A real VM. Signup needs a card; Always Free resources are not charged. |
+| **Koyeb (free, scale-to-zero OFF)** | Free tier | A real container, not a function. 1 vCPU / 512 MB / 2000 MB disk, Docker supported. **Must disable scale-to-zero** — a sleeping instance loses all session state. 512 MB is tight but adequate for this workload. |
 | **Fly.io** | ~$2.19/mo | A real machine, not a function. Set `min_machines_running = 1`. |
 | **Render (paid Starter)** | $7/mo | Always on, no spin-down. |
 | **DigitalOcean / Hetzner** | ~$4/mo | Most predictable. |
 | **A Raspberry Pi at home** | Hardware cost | Needs port forwarding and a stable IP. |
+| **Oracle Cloud Always Free** | — | **Unavailable.** The always-free signup tier was closed to new signups, so this is not a usable target. |
 
 **The architectural consequence:** session state lives in the **process memory of a
 single long-running server**. Therefore:
@@ -1019,10 +1021,13 @@ worth the twenty minutes.
 | A feature's window or "current event counts" semantics is off by one | 18, and cascades | Feature metadata derived mechanically from the PDF table; boundary tests |
 | The gap-timeout design mishandles a skipped seq | 12 + 12 | Buffered reorder with a per-session event, skip-on-timeout, STALE_SEQ for a late arrival |
 | Hold capacity / freeze / verdict semantics are subtly wrong | 12 + 10 | Explicit unit tests for each |
-| Hosting spins down or splits state | Everything | Persistent VM, one worker, verified with a two-request live test before submitting |
+| Hosting spins down or splits state | Everything | A host that never sleeps (Koyeb free with scale-to-zero off), one worker, verified with a two-request live test before submitting |
 | Running out of time before the compiler is done | Everything | The prompt order puts the compiler third; the appendix says to cut deployment before the compiler |
 
 **What would improve the score further, in priority order**
+
+These four are implemented as **Prompt 7** (optional) in `docs/PROMPTS.md`. Run it
+only once the public URL is live and the practice night replays clean.
 
 1. **A compiler differential fuzzer.** Generate rule texts from the keyword table
    (permuting the phrasings the desk uses), compile them, and check the tree against

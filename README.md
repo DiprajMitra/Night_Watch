@@ -173,10 +173,12 @@ mid-night, and the cold start exceeds the grader's 8-second per-request budget.
 Render does hand out a free `onrender.com` hostname, so no custom domain is
 needed there — but the sleep behaviour makes it unsafe for this service.
 
-**The service therefore runs on a persistent VM** (Oracle Cloud Always Free is
-the recommended free target; Fly.io with `min_machines_running = 1`, a paid
-Render plan, or a Raspberry Pi also work), with Caddy in front providing a
-permanent Let's Encrypt HTTPS certificate. See
+**The service therefore runs on a host that never sleeps.** The recommended free
+target is a **Koyeb free-tier container with scale-to-zero turned off** (a real
+container, not a function, with its own public HTTPS hostname). A persistent VM
+with Caddy in front works too, as do Fly.io with `min_machines_running = 1`, a
+paid Render plan, or a Raspberry Pi at home. Oracle Cloud Always Free is not
+available — the always-free signup tier is closed to new signups. See
 [`docs/SETUP.md`](docs/SETUP.md).
 
 ---

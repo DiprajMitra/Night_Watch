@@ -1,7 +1,12 @@
 # Prompt Pack — Opus 4.8 build sequence
 
-Seven prompts, run in order. Each one is self-contained: paste it into puku-cli with
-Opus 4.8 as the model, from the repo root.
+Seven prompts, run in order, plus one optional. Each one is self-contained: paste it
+into puku-cli with Opus 4.8 as the model, from the repo root.
+
+**Prompts 0–6 are the build. Prompt 7 is optional** — it buys margin on the two
+components where a silent bug costs the most (the compiler, and out-of-order
+delivery). Only run it once the public URL is live and the practice night replays
+clean.
 
 ## How to start (right now)
 
@@ -14,7 +19,8 @@ Opus 4.8 as the model, from the repo root.
 4. **Paste Prompt 1**, then 2, 3, 4, 5, 6 — one at a time, in order. After each,
    confirm the four checks pass and a commit landed.
 5. **After Prompt 6**, deploy, run the smoke test against the live URL, record the
-   video, submit.
+   video, submit. **Prompt 7 is optional** — run it only if the URL is live, the
+   night replays clean, and you have 30+ minutes of slack before the deadline.
 
 Do **not** paste all seven at once. The prompts depend on each other's output, and
 running them concurrently will produce a mess of half-written modules.
@@ -626,10 +632,16 @@ Vercel serverless functions are therefore WRONG for this service:
   - deploying a Docker container to Vercel does not help - it runs as a Vercel
     Function (Container runtime is beta), with the same stateless model
 
-TARGET: a persistent VM with a public HTTPS URL.
-Preferred: Oracle Cloud Always Free (Ampere A1, 2 OCPU / 12 GB RAM). Alternatives:
-Fly.io with min_machines_running = 1 (confirm it does not scale to zero), Render,
-Railway, DigitalOcean, a Raspberry Pi at home.
+TARGET: a host that never sleeps, with a public HTTPS URL.
+Preferred (free): Koyeb free tier with scale-to-zero DISABLED - a real container
+(1 vCPU / 512 MB / 2000 MB disk), Docker support, its own public HTTPS hostname.
+The scale-to-zero setting is the one that matters: a sleeping instance loses all
+session state and its cold start breaks the 8 s per-request budget.
+Alternatives: a persistent VM with Caddy in front, Fly.io with
+min_machines_running = 1 (confirm it does not scale to zero), Render on a paid
+plan, Railway, DigitalOcean, a Raspberry Pi at home.
+Not available: Oracle Cloud Always Free (the always-free signup tier is closed
+to new signups), and Render's free tier (spins down after 15 min idle).
 
 Do this:
 
@@ -758,6 +770,166 @@ Do this:
 
 ---
 
+## Prompt 7 — Optional hardening: fuzz the compiler, permute the night (ONLY if you have time)
+
+**Read this first: this prompt is OPTIONAL.** Prompts 0–6 are the build. Prompt 7 buys
+margin, not points. **Do not start it unless the deployment is already live, the
+public URL answers, and the practice night replays clean against it.** If the URL
+is not up, this prompt is worthless — the deployment is worth far more than any
+fuzzer.
+
+Run it only if you have **30+ minutes of genuine slack** before the deadline and
+your teammate is not waiting on you. If you are cutting it fine, skip straight to
+the appendix and submit.
+
+**Why this prompt exists.** Scoring is *graded against our own night*. One wrong
+answer cascades: every later event in that night is computed from a wrong balance,
+so a single compiler bug can cost an entire night's worth of dimensions rather
+than one check. These four additions attack exactly that, in order of value per
+minute:
+
+1. **The compiler is the single highest-leverage component** (14 marks directly,
+   plus it decides every consequence downstream). A parser that guesses when it is
+   unsure produces a *plausible* wrong tree — and a plausible wrong tree passes a
+   smoke test. That is the worst possible failure mode.
+2. **The rule text in the hidden set will not be the exact text we practised on.**
+   The two Night 0 rules come in two different English wordings (R-1 and R-2). If
+   our compiler only handles the exact strings we saw, we pass the practice night
+   and fail the real one.
+3. **The night can arrive in any delivery order.** Our practice set has one
+   canonical wave. The grader controls the order.
+
+Do this:
+
+### 1. A differential fuzzer for the compiler
+
+Write `tests/fuzz_compiler.py` (or `src/nightwatch/compile/fuzz.py` invoked by a
+pytest test). The idea is to **cross-check two independent implementations** of
+the same parse:
+
+* The **production compiler** (the deterministic one built in Prompt 3).
+* A **reference parser** written from scratch, simpler and deliberately naive —
+  it re-derives the condition tree from the sentence using a different strategy
+  (for example: tokenise, find the boolean connectives by scanning for
+  "and"/"or"/"not" at clause boundaries, then match each clause against the
+  keyword table positionally, without the production compiler's phrase-matching
+  machinery).
+
+Generate a corpus of rule sentences by:
+* taking each keyword-table row from `problem_set/Night_Watch_Rule_Language.pdf`
+  and wrapping it in each of the connective templates the language defines
+  ("all of", "any of", "not", nesting);
+* applying **mutations** to the corpus: drop a keyword, swap two clauses, change an
+  operator (`greater than` → `less than`), change a number, change a unit, change
+  a subject, change a window length.
+
+Then assert, over the whole corpus:
+
+* The two parsers agree on the **normalised condition tree** — compare the tree
+  structurally, ignoring key order and cosmetic formatting.
+* **When they disagree, the production compiler raises `CompilationError` rather
+  than returning a tree.** This is the property that actually matters. A
+  disagreement where the production compiler returns a tree is a **bug in the
+  production compiler** — it guessed. Every such case is a finding; write each one
+  down with the offending sentence.
+* The production compiler **never raises an unexpected exception type** — always
+  `CompilationError` (which maps to 422), never `KeyError`/`AttributeError`/
+  `RecursionError` escaping to the caller.
+* The compiled tree satisfies the **structural invariants** from the Rule
+  Language PDF: leaf nodes have exactly one operator, `all`/`any` have at least
+  one child, `not` has exactly one child, every leaf references a fact that exists
+  in the keyword table, every operator is in the closed vocabulary, and no tree
+  exceeds the depth cap.
+
+Run the fuzzer with a fixed seed and **commit the seed and the corpus**. A fuzzer
+that finds nothing because it is not reproducible is worth nothing.
+
+**If the fuzzer finds bugs in the production compiler, fix the production
+compiler, not the reference parser.** The production compiler is what runs.
+
+### 2. A paraphrase corpus for the rule language
+
+Create `tests/fixtures/paraphrases.py`: for each of the two Night 0 rules, write
+**at least four semantically identical English wordings** — including the two
+official R-1 and R-2 forms, a terse imperative form, and a form with different
+connective phrasing but the same boolean structure.
+
+For every paraphrase, assert that the compiled tree is **semantically equivalent**
+to the tree for the canonical wording. Compare **semantically**, not byte-wise:
+two trees are equivalent if they have the same boolean structure and the same
+leaves (same fact, same operator, same value) — the leaf *order* inside an `all`
+may differ, and the tree may be re-associated (`all[a, all[b, c]]` and
+`all[all[a, b], c]` are equivalent).
+
+Also assert the **negative** cases: sentences that *look* close but mean something
+different (a different window, a different subject, a different comparison
+direction) must either compile to a *different* tree or fail to compile. They must
+never silently compile to the same tree as the canonical wording. This is what
+catches a parser that ignores the window length or the operator.
+
+### 3. A second-opinion compile mode
+
+Add an **optional** compile-time cross-check, enabled by an environment variable
+(`NIGHTWATCH_COMPILE_STRICT=1`) and used only in tests — never in production,
+where it would double the latency.
+
+* The production compiler produces the tree.
+* The reference parser independently produces a tree.
+* If they disagree **and** the production compiler did not raise, the strict mode
+  raises `CompilationError` (→ 422 `COMPILATION_FAILED`).
+
+This turns the fuzzer's offline finding into a **runtime guarantee**: in strict
+mode the service would rather refuse a rule than mis-apply one. Note in the
+README that the grader will run in normal (non-strict) mode, and that strict mode
+is a development tool.
+
+**Do not enable strict mode for the deployment.** It is a safety net for
+development, not the production configuration.
+
+### 4. Replay the practice night in every delivery permutation
+
+Extend `scripts/replay_night.py` with a `--permute` mode:
+
+* Enumerate **every** ordering of Night 0's seven deliveries that respects the
+  constraints in the night file (the wave spec), and for each ordering, replay it
+  against a fresh service instance and diff every field of every response against
+  the expected body.
+* Assert that the **decisions and consequences are identical across all
+  permitted orderings** — that is the whole point of the out-of-order and
+  idempotency dimensions. The `facts` map may legitimately differ per event
+  (a window that includes the current event depends on when the event arrives),
+  so compare facts **only where the specification makes them order-independent**,
+  and document in the test why the others differ.
+* Assert that **replaying the same delivery twice** returns the identical response
+  and does not double-apply the money movement (the idempotency dimension).
+* Assert that a **stale sequence** (a seq already superseded) is rejected with
+  `409 STALE_SEQ`, and that a **replayed seq with a different payload** is
+  rejected with `409 PAYLOAD_MISMATCH`.
+
+At minimum, run these three orderings: the canonical wave, its reverse, and one
+fully shuffled ordering that the wave spec permits. If the full enumeration is
+slow, keep the full enumeration as a slow-marked test and always run the three
+named ones in the default suite.
+
+### 5. Finish
+
+* `ruff check .`, `ruff format --check .`, `mypy src/nightwatch`, `pytest -q` all
+  clean.
+* `pytest -q -m slow` passes (the full permutation enumeration).
+* Re-run `./scripts/smoke_test.sh https://<your-public-url>` — the fuzzer must
+  not have changed any behaviour the real service depends on.
+* **Commit.** Conventional-commit message, e.g.
+  `test: add compiler differential fuzzer and night permutation replay`.
+* **Do not redeploy.** If a fix to the production compiler was needed, redeploy
+  **once**, re-run the smoke test, and then stop. If it is past 9:55 PM, do not
+  redeploy at all — a broken deploy is far worse than a missed improvement.
+
+**Time-box this to 30 minutes.** If it is not working by then, `git checkout` the
+branch, keep the passing state, and spend the remaining time on the video and the
+submission form.
+
+---
+
 ## Appendix — the four hours
 
 | When | What |
@@ -767,8 +939,9 @@ Do this:
 | 7:20 PM | Prompt 3 (the compiler). The highest-risk component - budget extra time here. |
 | 8:10 PM | Prompt 4 (state machine). |
 | 8:50 PM | Prompt 5 (API). Replay Night 0 through real HTTP. |
-| 9:20 PM | Prompt 6 (Docker, VM deploy, README, GitHub, video script). **Get the public URL up.** |
-| 9:45 PM | Smoke test against the public URL. Fix only what is broken. |
+| 9:20 PM | Prompt 6 (Docker, deploy, README, GitHub, video script). **Get the public URL up.** |
+| 9:35 PM | Smoke test against the public URL. Fix only what is broken. |
+| 9:40 PM | **Prompt 7 (optional)** — only if the URL is live, the night replays clean, and you have 30+ min of slack. Otherwise skip it. |
 | 9:55 PM | Final commit. Freeze the code. **Do not touch the deployment after this.** |
 | 10:00 PM | Submit: base URL, GitHub repo, commit hash, video link. Repo public by 10:05 PM. |
 | 10:05 PM | Switch the repo to public. Verify it loads. Stop touching everything. |

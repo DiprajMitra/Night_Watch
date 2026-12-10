@@ -21,8 +21,8 @@
 #       (Upstash Redis) with atomic transitions — see DESIGN.md 10.2; or
 #   (b) you use a paid Render plan where the service stays resident.
 #
-# See deploy/README.md for the recommended free target (Oracle Cloud Always
-# Free) and docs/DESIGN.md 10.1 for the full host comparison.
+# For a FREE persistent host, use Koyeb with scale-to-zero OFF instead — see
+# deploy/README.md, and docs/DESIGN.md 10.1 for the full host comparison.
 # ---------------------------------------------------------------------------
 
 services:

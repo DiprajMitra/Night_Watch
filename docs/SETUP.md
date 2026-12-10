@@ -200,37 +200,66 @@ Free-host verdict, checked against each provider's own documentation:
 | Vercel + Docker | Container runtime is beta, runs as a Vercel Function | **No** |
 | **Render (free)** | Spins down after **15 min** idle; wake takes **~1 min**; 750 instance-hours/month | **No** |
 | Fly.io (free) | 7-day trial / $1 credit for new orgs; always-on VMs ~$2.19/mo | **Not free** |
-| **Oracle Cloud Always Free** (Ampere A1, 2 OCPU / 12 GB) | Always on, in-memory state intact | **Yes** |
+| **Koyeb (free, scale-to-zero OFF)** | 1 vCPU / 512 MB / 2000 MB disk; Docker supported; sleeping is optional | **Yes — with scale-to-zero disabled** |
+| Oracle Cloud Always Free | — | **Unavailable** — the always-free signup tier is closed to new signups |
 
 If you must use a sleeping host, the only safe path is to move session state into
 an always-available external store (Upstash Redis) and make every transition
 atomic — `docs/DESIGN.md` §10.2. It roughly triples the state-layer complexity and
 risks the concurrency and idempotency dimensions (26 of 100 marks).
 
-### 3.2 Provision the VM (Oracle Cloud Always Free — recommended)
+### 3.2 Provision the host (Koyeb free tier — recommended)
 
-1. Sign up: <https://www.oracle.com/cloud/free/> — a card is required, but
-   Always Free resources are not charged.
-2. **Compute → Instances → Create instance**
-   - Shape: **Ampere** → `VM.Standard.A1.Flex`
-   - OCPU: **2**, RAM: **12 GB**
-   - Image: Ubuntu 22.04 or 24.04
-   - Add your SSH public key
-3. **Networking → Virtual Cloud Networks → Security Lists → Add Ingress Rules**
-   - TCP 22 from 0.0.0.0/0 (SSH)
-   - TCP 80 and 443 from 0.0.0.0/0 (HTTP/HTTPS for Caddy)
-   - Do **not** open 8000 — Caddy proxies to it over localhost.
-4. Note the **public IP**.
+Koyeb's free tier runs a real container (not a serverless function) with
+1 vCPU / 512 MB RAM / 2000 MB disk and Docker support. It provides its own
+HTTPS hostname automatically.
 
-### 3.3 Domain
+**The one setting that decides whether this works: disable scale-to-zero.**
+A sleeping instance loses every session's state, and the ~30 s cold start
+threatens the 8-second per-request budget.
 
-Use a **subdomain** of a domain you control:
+1. Sign up: <https://www.koyeb.com/> (GitHub or Google sign-in works).
+2. **Create a service** → **Docker** deployment.
+   - Registry: **Docker Hub** (or GitHub).
+   - Image: your pushed image, e.g. `docker.io/<you>/nightwatch:latest`.
+   - Port: **8000**, Protocol **HTTP**.
+   - Region: closest to the grader.
+   - Instance count: **1**.
+   - **Scale to zero: OFF.**
+   - Health check path: `/health`.
+3. **Environment variables** (same set as `deploy/render.yaml`):
+   ```
+   NIGHTWATCH_ENV=production
+   NIGHTWATCH_WORKERS=1
+   NIGHTWATCH_SESSION_TTL_SECONDS=172800
+   NIGHTWATCH_MAX_BODY_BYTES=262144
+   NIGHTWATCH_MAX_CONCURRENT_REQUESTS=64
+   NIGHTWATCH_RATE_LIMIT_PER_MINUTE=120
+   ```
+4. Deploy. Koyeb gives you `https://<service>-<team>.koyeb.app` with a valid
+   certificate — that URL alone satisfies the submission form. **You do not need
+   your own domain.**
+5. Verify: `curl -s https://<your-koyeb-url>/health` → `{"status":"ok"}`
+
+> **If your account has no Koyeb access either**, the remaining free paths are
+> a Render **paid** Starter plan ($7/mo), a Fly.io always-on machine (~$2.19/mo),
+> or a small VPS (~$4/mo). A 4-hour hackathon can absorb a one-off $4 charge far
+> more easily than a zeroed score from a sleeping host. Failing that, a Raspberry
+> Pi at home with a port forward is genuinely free and genuinely always-on.
+
+### 3.3 Domain (optional)
+
+If you want a custom hostname, use a **subdomain** of a domain you control:
 
 ```
-api.dipraj.bond.  A  <VM_PUBLIC_IP>
+api.dipraj.bond.  A  <host public IP>
 ```
 
 Verify with `dig +short api.dipraj.bond`.
+
+> **You probably do not need this.** Koyeb, Render and Fly all hand out a
+> public HTTPS hostname for free. The submission form only asks for a base URL
+> where `GET /health` returns 200.
 
 > **Important:** `dipraj.bond` already serves a Vercel-hosted site — the apex
 > returns `HTTP 308 → https` with `server: Vercel`, and `www.dipraj.bond` is a
@@ -248,7 +277,31 @@ Verify with `dig +short api.dipraj.bond`.
 
 ### 3.4 Deploy
 
-On the VM:
+#### 3.4a Container hosts (Koyeb / Render paid / Fly) — recommended
+
+Build and push the image, then point the host at it:
+
+```bash
+# build
+docker build -t docker.io/<you>/nightwatch:latest .
+
+# push (Docker Hub)
+docker login
+docker push docker.io/<you>/nightwatch:latest
+```
+
+In the Koyeb (or Render/Fly) dashboard, set the image to
+`docker.io/<you>/nightwatch:latest` with port **8000** and health check
+`/health`. The platform terminates TLS, so there is no Caddy step.
+
+The container listens on `0.0.0.0:8000` and must run **one** worker. If you use
+a `Procfile`/`startCommand`, it is:
+
+```
+uvicorn nightwatch.main:app --host 0.0.0.0 --port 8000 --workers 1
+```
+
+#### 3.4b A real VM (if you have one) — Docker + Caddy
 
 ```bash
 sudo apt update
@@ -277,20 +330,26 @@ may take ~30 seconds while the certificate is issued.
 
 ```bash
 # 1. health over the public URL
-curl -s -o /dev/null -w '%{http_code}\n' https://api.dipraj.bond/health
+curl -s -o /dev/null -w '%{http_code}\n' https://<your-public-url>/health
 # 200
 
 # 2. the full practice night against the LIVE public URL
-./scripts/smoke_test.sh https://api.dipraj.bond
+./scripts/smoke_test.sh https://<your-public-url>
 # 7/7 deliveries matched
 ```
 
 If the replay fails against the public URL but passes locally, the problem is the
 host, not the code.
 
+> **Check the host is not sleeping.** Curl `/health` twice with a gap of 20
+> minutes. If the second request is slow or times out, the host is scaling to
+> zero — that alone is enough to lose the evaluation. Fix it before submitting.
+
 ### 3.6 Make it survive
 
-* The container has `restart: always`. The systemd unit
+* On a container host, the platform restarts the container on crash. Verify the
+  restart policy is on.
+* On a VM, the container has `restart: always`. The systemd unit
   (`deploy/systemd/nightwatch.service`) restarts the whole stack if Docker restarts.
 * Install the unit:
 
