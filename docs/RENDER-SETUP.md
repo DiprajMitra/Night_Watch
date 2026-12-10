@@ -120,6 +120,29 @@ curl -s https://nightwatch-<hash>.onrender.com/health
 # {"status":"ok"}
 ```
 
+### The port: why the Dockerfile reads `$PORT`
+
+Render injects a `PORT` environment variable and routes public traffic to the
+port the process binds. **If the app ignores `PORT`, Render assumes port
+10000** — a different port from the one we bind — so the build succeeds but the
+service never receives traffic.
+
+The `Dockerfile` therefore starts uvicorn with `--port ${PORT:-8000}` and the
+`HEALTHCHECK` reads the same value. That works on Render (`PORT` is injected),
+on Docker Compose (falls back to 8000) and locally.
+
+> **If the service builds but `/health` never answers** and the logs show
+> uvicorn starting without a port, that is this. Confirm the image was rebuilt
+> after the port fix.
+
+### `WEB_CONCURRENCY`
+
+Render sets `WEB_CONCURRENCY=1` automatically on the free tier (one CPU), which
+matches our one-worker requirement. It does not affect the Dockerfile's
+`--workers 1` — uvicorn's own flag is what governs our process. Do not set
+`WEB_CONCURRENCY` to anything higher; multiple workers would split the
+per-session state across separate process memories.
+
 ---
 
 ## Step 5 — set up the keep-alive (CRITICAL)
@@ -214,6 +237,7 @@ locally but fails on Render, the problem is the host, not the code.
 | `/health` times out | The service is asleep (no keep-alive) | Run `scripts/keepalive.sh`; it will take ~60 s to wake. Then fix the cron. |
 | Second ping after 20 min is slow | The keep-alive is not reaching Render | Check `crontab -l`, check the log file, check the URL for a typo. |
 | `502 Bad Gateway` | The container crashed or is restarting | Render dashboard → Logs tab. |
+| Builds fine, but `/health` never answers | The app bound a port Render does not route to | Confirm the image was rebuilt after the `PORT` fix; the Dockerfile must read `${PORT:-8000}`. |
 | Build is slow every time | The Docker layer cache is being invalidated | `COPY pyproject.toml` then `pip install` is already ordered correctly for this. |
 
 ---
