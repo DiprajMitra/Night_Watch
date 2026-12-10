@@ -447,10 +447,10 @@ class TestBodyLimit:
     """The request body size cap."""
 
     async def test_a_body_over_the_limit_is_rejected(self, client: httpx.AsyncClient):
-        from nightwatch.api import app as app_module
+        from nightwatch.config import settings
 
-        original = app_module.MAX_BODY_BYTES
-        app_module.MAX_BODY_BYTES = 512
+        original = settings.max_body_bytes
+        settings.max_body_bytes = 512
         try:
             payload = copy.deepcopy(night0.event(1))
             payload["padding"] = "x" * 4096
@@ -458,7 +458,18 @@ class TestBodyLimit:
             assert response.status_code == 400
             assert response.json() == {"error": "INVALID_FIELD"}
         finally:
-            app_module.MAX_BODY_BYTES = original
+            settings.max_body_bytes = original
+
+    async def test_a_body_under_the_limit_is_accepted(self, client: httpx.AsyncClient):
+        from nightwatch.config import settings
+
+        original = settings.max_body_bytes
+        settings.max_body_bytes = 262144
+        try:
+            response = await client.post("/decide", json=night0.event(1))
+            assert response.status_code == 200
+        finally:
+            settings.max_body_bytes = original
 
 
 class TestEventOrdering:

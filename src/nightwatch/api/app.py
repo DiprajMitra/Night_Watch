@@ -42,7 +42,6 @@ import time
 from typing import Any, Final
 
 from fastapi import FastAPI, Request
-from fastapi.responses import ORJSONResponse
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 
@@ -56,15 +55,13 @@ from nightwatch.api.errors import (
     nightwatch_error_handler,
     unhandled_error_handler,
 )
+from nightwatch.api.responses import json_response
 from nightwatch.api.schemas import parse_event
 from nightwatch.config import configure_logging, settings
 from nightwatch.core.errors import NightWatchError as CoreNightWatchError
 from nightwatch.core.types import Event
 
 logger = logging.getLogger(__name__)
-
-#: The largest body the service reads, in bytes.
-MAX_BODY_BYTES: Final = settings.max_body_bytes
 
 #: The response of the health check.
 HEALTH_BODY: Final[dict[str, str]] = {"status": "ok"}
@@ -123,7 +120,7 @@ class ConcurrencyLimitMiddleware:
             The response.
         """
         if in_flight.locked():
-            return ORJSONResponse(status_code=503, content={"error": "TOO_MANY_REQUESTS"})
+            return json_response({"error": "TOO_MANY_REQUESTS"}, status_code=503)
         async with in_flight:
             return await call_next(request)
 
@@ -154,7 +151,7 @@ class RateLimitMiddleware:
                 "rate limit exceeded",
                 extra={"client": client_key(request), "path": request.url.path},
             )
-            return ORJSONResponse(status_code=429, content={"error": "RATE_LIMITED"})
+            return json_response({"error": "RATE_LIMITED"}, status_code=429)
         return await call_next(request)
 
 
@@ -175,7 +172,6 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
         docs_url=None if settings.is_production else "/docs",
         redoc_url=None if settings.is_production else "/redoc",
-        default_response_class=ORJSONResponse,
     )
 
     application.add_exception_handler(NightWatchError, nightwatch_error_handler)
@@ -186,10 +182,10 @@ def create_app() -> FastAPI:
     # then the body cap.
     application.middleware("http")(RateLimitMiddleware())
     application.middleware("http")(ConcurrencyLimitMiddleware())
-    application.middleware("http")(BodyLimitMiddleware(MAX_BODY_BYTES))
+    application.middleware("http")(BodyLimitMiddleware())
 
     @application.get("/health")
-    async def health() -> ORJSONResponse:
+    async def health() -> Response:
         """The health check.
 
         It reads no session state, so it answers while other requests are in
@@ -198,10 +194,10 @@ def create_app() -> FastAPI:
         Returns:
             ``200 {"status":"ok"}``.
         """
-        return ORJSONResponse(status_code=200, content=dict(HEALTH_BODY))
+        return json_response(dict(HEALTH_BODY), status_code=200)
 
     @application.post("/decide")
-    async def decide(request: Request) -> ORJSONResponse:
+    async def decide(request: Request) -> Response:
         """Answer one arriving event.
 
         Args:
@@ -215,7 +211,7 @@ def create_app() -> FastAPI:
     return application
 
 
-async def _decide(request: Request) -> ORJSONResponse:
+async def _decide(request: Request) -> Response:
     """Run one event through the service and render the answer.
 
     Args:
@@ -230,10 +226,10 @@ async def _decide(request: Request) -> ORJSONResponse:
     # chance to answer first: a malformed body is a MALFORMED_JSON, not a
     # framework 422.
     raw = await request.body()
-    if len(raw) > MAX_BODY_BYTES:
+    if len(raw) > settings.max_body_bytes:
         logger.warning(
             "request body too large",
-            extra={"size": len(raw), "limit": MAX_BODY_BYTES},
+            extra={"size": len(raw), "limit": settings.max_body_bytes},
         )
         return error_response("INVALID_FIELD")
 
@@ -290,7 +286,7 @@ async def _decide(request: Request) -> ORJSONResponse:
         matched_rules=tuple(response.get("matched_rules", ())),
         started=started,
     )
-    return ORJSONResponse(status_code=200, content=response)
+    return json_response(response, status_code=200)
 
 
 async def _run(event: Event) -> dict[str, Any]:
@@ -421,7 +417,6 @@ app: Final = create_app()
 
 __all__ = [
     "HEALTH_BODY",
-    "MAX_BODY_BYTES",
     "app",
     "create_app",
 ]

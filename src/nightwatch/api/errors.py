@@ -42,8 +42,9 @@ from __future__ import annotations
 from typing import Final
 
 from fastapi import Request
-from fastapi.responses import ORJSONResponse
+from starlette.responses import Response
 
+from nightwatch.api.responses import json_response
 from nightwatch.core.errors import (
     CompilationError,
     ConflictError,
@@ -114,7 +115,7 @@ def error_body(code: str) -> dict[str, str]:
     return {"error": code}
 
 
-def error_response(code: str) -> ORJSONResponse:
+def error_response(code: str) -> Response:
     """Build the response for an error code.
 
     Args:
@@ -123,10 +124,10 @@ def error_response(code: str) -> ORJSONResponse:
     Returns:
         The response, with the status the code maps to.
     """
-    return ORJSONResponse(status_code=status_for(code), content=error_body(code))
+    return json_response(error_body(code), status_code=status_for(code))
 
 
-async def nightwatch_error_handler(_: Request, exc: Exception) -> ORJSONResponse:
+async def nightwatch_error_handler(_: Request, exc: Exception) -> Response:
     """Turn a deliberate Night Watch error into its wire response.
 
     Every exception the service raises on purpose carries its own code, so
@@ -143,7 +144,7 @@ async def nightwatch_error_handler(_: Request, exc: Exception) -> ORJSONResponse
     return error_response(exc.code)
 
 
-async def unhandled_error_handler(_: Request, exc: Exception) -> ORJSONResponse:
+async def unhandled_error_handler(_: Request, exc: Exception) -> Response:
     """Turn an unexpected error into a JSON 500.
 
     The service must never answer with an HTML error page: the grader parses
