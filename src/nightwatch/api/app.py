@@ -57,7 +57,7 @@ from nightwatch.api.errors import (
 )
 from nightwatch.api.responses import json_response
 from nightwatch.api.schemas import parse_event
-from nightwatch.config import configure_logging, settings
+from nightwatch.config import settings
 from nightwatch.core.errors import NightWatchError as CoreNightWatchError
 from nightwatch.core.types import Event
 
@@ -408,8 +408,6 @@ def _log_decision(
         return
     logger.info("event decided", extra=extra)
 
-
-configure_logging()
 
 #: The application uvicorn serves.
 app: Final = create_app()

@@ -40,7 +40,7 @@ from datetime import timedelta
 
 from fastapi import Request
 
-from nightwatch.config import Settings, settings
+from nightwatch.config import Settings, configure_logging, settings
 from nightwatch.core.dispatch import NightDispatcher
 from nightwatch.state.store import SessionStore
 
@@ -171,6 +171,7 @@ async def lifespan(app: object) -> AsyncIterator[None]:
     # The idle timeout is the session TTL: a session nobody has touched for
     # the length of the evaluation window is finished.
     store._idle_timeout = timedelta(seconds=settings.session_ttl_seconds)
+    configure_logging()
     task = await start_janitor(store, interval_seconds=60.0)
     logger.info(
         "night watch started",

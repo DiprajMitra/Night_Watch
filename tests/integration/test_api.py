@@ -27,7 +27,6 @@ import pytest
 
 from nightwatch.api.app import create_app
 from nightwatch.api.deps import dispatcher
-from nightwatch.core.types import Event
 from nightwatch.state.store import SessionStore
 from tests.fixtures import night0
 
@@ -485,15 +484,3 @@ class TestEventOrdering:
         response = await client.post("/decide", json=night0.event(6))
         assert response.status_code == 200
         assert response.json() == night0.expected_response(6)
-
-
-def _unused_event_type_guard(event: Event) -> None:
-    """Keep the import of Event meaningful for the type checker.
-
-    Args:
-        event: The event.
-
-    Returns:
-        Nothing.
-    """
-    assert event.seq >= 1
