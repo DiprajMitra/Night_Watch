@@ -166,20 +166,24 @@ requests) and does not keep instances warm, which threatens the 90-second health
 readiness window. Deploying a Docker container to Vercel does not help — the
 Container runtime runs it as a Vercel Function with the same stateless model.
 
-**Render's free tier is disqualified for the same underlying reason.** A free
-Render service spins down after 15 minutes without inbound traffic and takes
-about a minute to start again. The spin-down wipes in-memory session state
-mid-night, and the cold start exceeds the grader's 8-second per-request budget.
-Render does hand out a free `onrender.com` hostname, so no custom domain is
-needed there — but the sleep behaviour makes it unsafe for this service.
+**Render's free tier is the same problem, but it has a fix.** A free Render
+service spins down after 15 minutes without inbound traffic and takes about a
+minute to start again. The spin-down wipes in-memory session state mid-night,
+and the cold start exceeds the grader's 8-second per-request budget.
+
+But Render's spin-down is driven purely by *inbound traffic*, and an external
+HTTP request counts. A cron job that pings `/health` every 5 minutes holds the
+instance resident for the whole 48-hour window — no spin-down, no cold start,
+no cost. `scripts/keepalive.sh` is that cron job.
 
 **The service therefore runs on a host that never sleeps.** The recommended free
-target is a **Koyeb free-tier container with scale-to-zero turned off** (a real
-container, not a function, with its own public HTTPS hostname). A persistent VM
-with Caddy in front works too, as do Fly.io with `min_machines_running = 1`, a
-paid Render plan, or a Raspberry Pi at home. Oracle Cloud Always Free is not
-available — the always-free signup tier is closed to new signups. See
-[`docs/SETUP.md`](docs/SETUP.md).
+target is a **Render free-tier container with a keep-alive cron** (a real
+container, not a function, with its own public HTTPS hostname — no domain
+needed). Alternatives: a **Koyeb free-tier container with scale-to-zero turned
+off**, a persistent VM with Caddy in front, Fly.io with
+`min_machines_running = 1`, a paid Render plan, or a Raspberry Pi at home.
+Oracle Cloud Always Free is not available — the always-free signup tier is
+closed to new signups. See [`docs/SETUP.md`](docs/SETUP.md).
 
 ---
 

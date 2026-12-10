@@ -633,15 +633,24 @@ Vercel serverless functions are therefore WRONG for this service:
     Function (Container runtime is beta), with the same stateless model
 
 TARGET: a host that never sleeps, with a public HTTPS URL.
-Preferred (free): Koyeb free tier with scale-to-zero DISABLED - a real container
+Preferred (free): Render free tier PLUS a keep-alive cron job. Render's free
+service spins down after 15 min without inbound traffic and takes ~1 min to
+restart, which destroys in-memory session state and breaks the 8 s per-request
+budget - BUT an external HTTP request counts as inbound activity, so a cron job
+pinging /health every 5 minutes holds the instance resident for the whole 48 h
+window. scripts/keepalive.sh already exists in the repo; wire it into a crontab
+entry and VERIFY it (ping, wait 20 min, ping again, confirm the second is fast).
+The keep-alive must run OUTSIDE the Render service - a sleeping instance cannot
+ping itself awake.
+Alternative (free): Koyeb free tier with scale-to-zero DISABLED - a real container
 (1 vCPU / 512 MB / 2000 MB disk), Docker support, its own public HTTPS hostname.
 The scale-to-zero setting is the one that matters: a sleeping instance loses all
 session state and its cold start breaks the 8 s per-request budget.
-Alternatives: a persistent VM with Caddy in front, Fly.io with
+Other alternatives: a persistent VM with Caddy in front, Fly.io with
 min_machines_running = 1 (confirm it does not scale to zero), Render on a paid
 plan, Railway, DigitalOcean, a Raspberry Pi at home.
 Not available: Oracle Cloud Always Free (the always-free signup tier is closed
-to new signups), and Render's free tier (spins down after 15 min idle).
+to new signups), and Render's free tier WITHOUT a keep-alive.
 
 Do this:
 
@@ -705,6 +714,10 @@ Do this:
          instance count to 1, and the README must state the spin-down caveat.
          (One already exists in deploy/render.yaml - read it, keep it consistent
          with the final hosting decision, and do not rewrite it from scratch.)
+       * scripts/keepalive.sh              - the keep-alive probe for a sleeping
+         host. It already exists in the repo. READ IT, then wire it into a
+         crontab entry and make sure it is documented in the README, because
+         on Render's free tier it is what keeps the service alive for 48 hours.
        * deploy/vercel.json                - ONLY as a note that it is unsuitable for
          this service, with the reason. Do NOT wire the API to Vercel.
    - scripts/deploy.sh: build, push the image, restart the service, wait for

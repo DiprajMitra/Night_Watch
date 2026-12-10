@@ -1,5 +1,5 @@
 # Night Watch - Byte City / RUET CSE Fest 2K27 / Mission 01
-.PHONY: help install lint format typecheck test replay smoke check clean
+.PHONY: help install lint format typecheck test replay smoke keepalive check clean
 
 PY ?= python3
 BASE ?= http://127.0.0.1:8000
@@ -13,6 +13,7 @@ help:
 	@echo "make test      - pytest"
 	@echo "make replay    - replay the practice night against BASE"
 	@echo "make smoke     - replay the practice night against a live URL (BASE=...)"
+	@echo "make keepalive - ping BASE once (keeps a sleeping host awake)"
 	@echo "make check     - lint + typecheck + test"
 	@echo "make clean     - remove caches"
 
@@ -36,6 +37,9 @@ replay:
 
 smoke:
 	./scripts/smoke_test.sh $(BASE)
+
+keepalive:
+	./scripts/keepalive.sh $(BASE)
 
 check: lint typecheck test
 

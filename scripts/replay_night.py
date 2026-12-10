@@ -2,12 +2,14 @@
 """Replay a practice night against a running service and diff every answer.
 
 Usage:
-    python scripts/replay_night.py [path/to/Night_Watch_Night_0.json] [--base URL] [--order seq|wave]
+    python scripts/replay_night.py [path/to/Night_Watch_Night_0.json] [--base URL]
+                                   [--order seq|wave]
 
 Default base URL is http://127.0.0.1:8000.
 
 Exit code 0 means every delivery matched the expected status and body.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -44,33 +46,27 @@ def request(base: str, method: str, path: str, body: Any = None) -> tuple[int, A
 
 
 def wave_order(deliveries: list[dict]) -> list[dict]:
-    """Order deliveries by their wave order, as the grader sends them."""
-    by_seq = {d["event"]["seq"]: d for d in deliveries}
+    """Order deliveries by their wave order, as the grader sends them.
+
+    Deliveries carry a "wave" tag. The "seq" wave is the in-order stream and is
+    delivered in ascending seq. Each "ooo" wave in the night's "waves" list names the
+    seqs of a block that arrives out of order, in the order the grader sends them;
+    those come after the seq wave.
+    """
     ordered: list[dict] = []
-    seen: set[int] = set()
-
-    for wave in ("seq", "ooo"):
-        pass
-
-    # Deliveries carry a "wave" tag and, for out-of-order waves, a "block" plus the
-    # night's "waves" list giving the order within the block.
-    blocks: dict[tuple[str, int], list[int]] = {}
-    for d in deliveries:
-        if d.get("wave") == "ooo":
-            blocks.setdefault((d["wave"], d.get("block", 0)), []).append(d["event"]["seq"])
 
     seq_wave = [d for d in deliveries if d.get("wave") == "seq"]
     seq_wave.sort(key=lambda d: d["event"]["seq"])
     ordered.extend(seq_wave)
 
-    night_waves = _night_waves()
-    for wave in night_waves:
+    by_seq = {d["event"]["seq"]: d for d in deliveries}
+    for wave in _night_waves():
         if wave.get("kind") != "ooo":
             continue
-        for block_index, seq in enumerate(wave.get("order", [])):
-            for d in deliveries:
-                if d["event"]["seq"] == seq:
-                    ordered.append(d)
+        for seq in wave.get("order", []):
+            delivery = by_seq.get(seq)
+            if delivery is not None:
+                ordered.append(delivery)
     return ordered
 
 

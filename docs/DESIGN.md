@@ -709,7 +709,7 @@ that sleeps.
 |---|---|---|
 | **Vercel serverless** | Stateless — process memory does not survive between invocations. Hobby caps at **10 concurrent executions**; grader runs several nights at once with bursts of ~30. Instances not kept warm. | **No** |
 | **Vercel + Docker** | Container runtime is beta and runs as a Vercel Function — same stateless model. | **No** |
-| **Render (free)** | Spins down after **15 minutes without inbound traffic**; wake takes **~1 minute**. 750 instance-hours/month per workspace. | **No — see below** |
+| **Render (free)** | Spins down after **15 minutes without inbound traffic**; wake takes **~1 minute**. 750 instance-hours/month per workspace. External HTTP requests count as inbound activity, so a keep-alive cron defeats the spin-down. | **Yes — with a keep-alive** |
 | **Fly.io (free)** | Free tier now only grants a 7-day trial / $1 credit for new orgs; always-on VMs start ~$2.19/mo. | **Not free** |
 | **Koyeb (free)** | 1 vCPU / 512 MB / 2000 MB disk. Supports Docker and scale-to-zero — **turn scale-to-zero OFF**. | **Conditional** |
 | **A persistent VM** | Always on, in-memory state intact. | **Yes** |
@@ -730,17 +730,43 @@ that sleeps.
    spin-down is a paid instance.
 
 > **Unless you can guarantee continuous traffic, Render's free tier is not safe for
-> this service.** If you do use it anyway, you must add an external state store
-> (see §10.2) — which costs you the 8-second budget and a lot of build time you do
-> not have.
+> this service.**
 
-**The target: a persistent VM (or a container service that never sleeps).**
+**But continuous traffic can be manufactured.** Render's spin-down is driven purely
+by *inbound traffic*, and Render's own documentation states that an external HTTP
+request counts as inbound activity (and wakes the service). So a keep-alive that
+pings `/health` every 5 minutes — far below the 15-minute threshold — holds the
+instance resident for the whole evaluation window with **no cold start and no
+spin-down**, at zero cost.
+
+**The rules for the keep-alive:**
+
+* It must run **outside** the Render service. A sleeping instance cannot ping
+  itself awake, and waking it still costs a minute.
+* It must probe an endpoint that is **free of side effects**. `/health` must not
+  depend on session state and must not create or mutate a session.
+* It must be **idempotent and cheap** — one GET, no retries storm, no payload.
+* It must **survive a URL change**. The script takes the URL as an argument (or
+  `NIGHTWATCH_URL`) rather than hard-coding it.
+* It must be **verified**, not assumed: ping, wait 20 minutes, ping again, and
+  confirm the second response is fast. A slow second response means the keep-alive
+  is not reaching Render and the service is sleeping.
+
+**The residual risk** is a keep-alive outage (a sleeping laptop, a cron provider
+incident) lasting more than 15 minutes. The consequence is bounded to the first
+request after the gap: it pays a ~1 min cold start and times out. After that the
+service is awake again, though any session that was mid-flight at the moment of
+the spin-down is lost — the same failure mode as a crash, which is why the
+keep-alive must be running before the submission is made, and verified.
+
+**The target: a host that never sleeps.**
 
 | Option | Cost | Notes |
 |---|---|---|
+| **Render (free) + keep-alive cron** | Free | **The recommended path.** A real container, not a function. 750 instance-hours/month. `onrender.com` hostname, no domain needed. The keep-alive is what makes it safe. |
 | **Koyeb (free, scale-to-zero OFF)** | Free tier | A real container, not a function. 1 vCPU / 512 MB / 2000 MB disk, Docker supported. **Must disable scale-to-zero** — a sleeping instance loses all session state. 512 MB is tight but adequate for this workload. |
 | **Fly.io** | ~$2.19/mo | A real machine, not a function. Set `min_machines_running = 1`. |
-| **Render (paid Starter)** | $7/mo | Always on, no spin-down. |
+| **Render (paid Starter)** | $7/mo | Always on, no spin-down, no keep-alive to babysit. |
 | **DigitalOcean / Hetzner** | ~$4/mo | Most predictable. |
 | **A Raspberry Pi at home** | Hardware cost | Needs port forwarding and a stable IP. |
 | **Oracle Cloud Always Free** | — | **Unavailable.** The always-free signup tier was closed to new signups, so this is not a usable target. |
@@ -783,9 +809,13 @@ process memory. The minimum viable change:
 
 This fallback roughly triples the complexity of the state layer and risks the
 concurrency and idempotency dimensions (26 of the 100 marks). **Spend the time
-getting a VM instead.** If you must use Render, do it — but understand that you are
-trading a certain loss of the concurrency, idempotency and stateful dimensions for
-a free tier.
+getting a keep-alive working instead** — it is about ten minutes of work and
+costs nothing, where this fallback costs a third of the build and a quarter of the
+marks.
+
+**Prefer this fallback over nothing only if the keep-alive genuinely cannot be
+made reliable.** If you use it, you are trading a certain loss of the concurrency,
+idempotency and stateful dimensions for a free tier.
 
 ---
 

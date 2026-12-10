@@ -198,28 +198,114 @@ Free-host verdict, checked against each provider's own documentation:
 |---|---|---|
 | Vercel serverless | Stateless; Hobby caps at 10 concurrent; not kept warm | **No** |
 | Vercel + Docker | Container runtime is beta, runs as a Vercel Function | **No** |
-| **Render (free)** | Spins down after **15 min** idle; wake takes **~1 min**; 750 instance-hours/month | **No** |
+| **Render (free) + keep-alive cron** | Spins down after **15 min** idle; wake takes **~1 min**; 750 instance-hours/month. An external HTTP request counts as inbound activity, so a 5-min cron ping holds it resident. | **Yes — with the keep-alive** |
+| **Render (free), no keep-alive** | Same spin-down, undefended | **No** |
 | Fly.io (free) | 7-day trial / $1 credit for new orgs; always-on VMs ~$2.19/mo | **Not free** |
 | **Koyeb (free, scale-to-zero OFF)** | 1 vCPU / 512 MB / 2000 MB disk; Docker supported; sleeping is optional | **Yes — with scale-to-zero disabled** |
 | Oracle Cloud Always Free | — | **Unavailable** — the always-free signup tier is closed to new signups |
 
-If you must use a sleeping host, the only safe path is to move session state into
-an always-available external store (Upstash Redis) and make every transition
-atomic — `docs/DESIGN.md` §10.2. It roughly triples the state-layer complexity and
-risks the concurrency and idempotency dimensions (26 of 100 marks).
+The **keep-alive** is the whole trick for Render free: a cron job pinging
+`/health` every 5 minutes keeps the instance resident for the whole 48-hour
+window, so there is no spin-down and no cold start. `scripts/keepalive.sh` is
+ready to use — see §3.2.
 
-### 3.2 Provision the host (Koyeb free tier — recommended)
+If you truly cannot make the keep-alive reliable, the only safe path is to move
+session state into an always-available external store (Upstash Redis) and make
+every transition atomic — `docs/DESIGN.md` §10.2. It roughly triples the
+state-layer complexity and risks the concurrency and idempotency dimensions
+(26 of 100 marks).
 
-Koyeb's free tier runs a real container (not a serverless function) with
-1 vCPU / 512 MB RAM / 2000 MB disk and Docker support. It provides its own
-HTTPS hostname automatically.
+### 3.2 Provision the host (Render free tier + keep-alive — recommended)
+
+Render's free tier runs a real container (not a serverless function) with
+750 instance-hours/month and gives you an `onrender.com` HTTPS hostname
+automatically. No card, no domain.
+
+**The one thing that makes it work: a keep-alive cron job.** Free services spin
+down after 15 minutes without inbound traffic, and an external HTTP request
+counts as inbound activity — so a cron ping every 5 minutes holds the instance
+resident for the whole 48-hour window, with no spin-down and no cold start.
+
+#### Step 1 — create the service
+
+1. Sign up at <https://render.com/> (GitHub or Google sign-in).
+2. **New → Web Service**, connect your private repo, or use **Existing Image**.
+3. **Runtime: Docker.** Render reads the `Dockerfile` at the repo root, so the
+   docker context must be the repo root.
+4. **Instance count: 1.**
+5. **Health check path: `/health`.**
+6. Region: closest to the grader.
+7. `deploy/render.yaml` encodes all of this if you prefer the Blueprint UI.
+
+Environment variables:
+
+```
+NIGHTWATCH_ENV=production
+NIGHTWATCH_WORKERS=1
+NIGHTWATCH_SESSION_TTL_SECONDS=172800
+NIGHTWATCH_MAX_BODY_BYTES=262144
+NIGHTWATCH_MAX_CONCURRENT_REQUESTS=64
+NIGHTWATCH_RATE_LIMIT_PER_MINUTE=120
+```
+
+#### Step 2 — set up the keep-alive
+
+On any machine that can run cron and is online for the whole window:
+
+```bash
+crontab -e
+*/5 * * * * /home/artim/Projects/Ruet_Project/scripts/keepalive.sh https://<your-service>.onrender.com >> /tmp/nightwatch-keepalive.log 2>&1
+```
+
+Confirm it works:
+
+```bash
+tail -f /tmp/nightwatch-keepalive.log
+# 2026-12-10T19:40:00Z ok https://<your-service>.onrender.com (200)
+```
+
+`make keepalive BASE=https://<your-service>.onrender.com` runs the same probe
+once, by hand.
+
+**The keep-alive must NOT run on the Render service itself** — a sleeping
+instance cannot ping itself awake, and waking it still costs a minute.
+
+If your laptop is not reliably on, run it from a free cron service
+(cron-job.org, a GitHub Actions schedule, or a second free service) instead.
+
+#### Step 3 — verify the keep-alive defeats the spin-down
+
+This is the one check that matters, and it costs 20 minutes of waiting:
+
+```bash
+./scripts/keepalive.sh https://<your-service>.onrender.com
+# wait 20 minutes
+time curl -s -o /dev/null -w '%{http_code}\n' https://<your-service>.onrender.com/health
+```
+
+A fast second response means the instance stayed resident. A slow one means the
+keep-alive is not reaching Render — fix that before submitting.
+
+#### Step 4 — verify the night against the live URL
+
+```bash
+./scripts/smoke_test.sh https://<your-service>.onrender.com
+# 7/7 deliveries matched
+```
+
+---
+
+### 3.2b Alternative: Koyeb free tier (scale-to-zero OFF)
+
+Koyeb's free tier runs a real container with 1 vCPU / 512 MB RAM / 2000 MB disk
+and Docker support. It provides its own HTTPS hostname automatically.
 
 **The one setting that decides whether this works: disable scale-to-zero.**
 A sleeping instance loses every session's state, and the ~30 s cold start
 threatens the 8-second per-request budget.
 
 1. Sign up: <https://www.koyeb.com/> (GitHub or Google sign-in works).
-2. **Create a service** → **Docker** deployment.
+2. **Create a service → Docker**.
    - Registry: **Docker Hub** (or GitHub).
    - Image: your pushed image, e.g. `docker.io/<you>/nightwatch:latest`.
    - Port: **8000**, Protocol **HTTP**.
@@ -227,25 +313,11 @@ threatens the 8-second per-request budget.
    - Instance count: **1**.
    - **Scale to zero: OFF.**
    - Health check path: `/health`.
-3. **Environment variables** (same set as `deploy/render.yaml`):
-   ```
-   NIGHTWATCH_ENV=production
-   NIGHTWATCH_WORKERS=1
-   NIGHTWATCH_SESSION_TTL_SECONDS=172800
-   NIGHTWATCH_MAX_BODY_BYTES=262144
-   NIGHTWATCH_MAX_CONCURRENT_REQUESTS=64
-   NIGHTWATCH_RATE_LIMIT_PER_MINUTE=120
-   ```
+3. **Environment variables** (same set as above).
 4. Deploy. Koyeb gives you `https://<service>-<team>.koyeb.app` with a valid
    certificate — that URL alone satisfies the submission form. **You do not need
    your own domain.**
 5. Verify: `curl -s https://<your-koyeb-url>/health` → `{"status":"ok"}`
-
-> **If your account has no Koyeb access either**, the remaining free paths are
-> a Render **paid** Starter plan ($7/mo), a Fly.io always-on machine (~$2.19/mo),
-> or a small VPS (~$4/mo). A 4-hour hackathon can absorb a one-off $4 charge far
-> more easily than a zeroed score from a sleeping host. Failing that, a Raspberry
-> Pi at home with a port forward is genuinely free and genuinely always-on.
 
 ### 3.3 Domain (optional)
 
@@ -277,9 +349,14 @@ Verify with `dig +short api.dipraj.bond`.
 
 ### 3.4 Deploy
 
-#### 3.4a Container hosts (Koyeb / Render paid / Fly) — recommended
+#### 3.4a Container hosts (Render / Koyeb / Fly) — recommended
 
-Build and push the image, then point the host at it:
+**Option A — deploy from the git repo.** Render and Koyeb both build the
+`Dockerfile` at the repo root themselves. Nothing to do locally; just point the
+host at the repo and the docker context to the repo root.
+
+**Option B — deploy from a registry.** Build and push the image, then point the
+host at it:
 
 ```bash
 # build
@@ -290,7 +367,7 @@ docker login
 docker push docker.io/<you>/nightwatch:latest
 ```
 
-In the Koyeb (or Render/Fly) dashboard, set the image to
+In the Render (or Koyeb/Fly) dashboard, set the image to
 `docker.io/<you>/nightwatch:latest` with port **8000** and health check
 `/health`. The platform terminates TLS, so there is no Caddy step.
 
@@ -344,9 +421,21 @@ host, not the code.
 > **Check the host is not sleeping.** Curl `/health` twice with a gap of 20
 > minutes. If the second request is slow or times out, the host is scaling to
 > zero — that alone is enough to lose the evaluation. Fix it before submitting.
+>
+> On Render free this is exactly what the keep-alive is for. Verify it with:
+>
+> ```bash
+> ./scripts/keepalive.sh https://<your-public-url>   # should print "ok ... (200)"
+> ```
+>
+> and confirm `crontab -l` shows the entry. **A keep-alive that has not been
+> tested is not a keep-alive.**
 
 ### 3.6 Make it survive
 
+* **Keep the keep-alive running for the whole 48-hour window.** This is the
+  single most important operational task. If the cron job dies, the service
+  sleeps ~15 minutes later and the next request pays a cold start.
 * On a container host, the platform restarts the container on crash. Verify the
   restart policy is on.
 * On a VM, the container has `restart: always`. The systemd unit
@@ -391,6 +480,8 @@ Extra things the portal mentions:
 
 - [ ] `curl -s https://<your-url>/health` returns `{"status":"ok"}` from a device
       that is not on your network (use mobile data)
+- [ ] The keep-alive is installed (`crontab -l`), has run at least once
+      successfully, and the host was still fast 20 minutes after the last ping
 - [ ] `./scripts/smoke_test.sh https://<your-url>` prints `7/7 deliveries matched`
 - [ ] The GitHub repo is **public** and loads in an incognito window
 - [ ] The repo's README shows the AI assistant disclosure and the tech stack

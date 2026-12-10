@@ -3,7 +3,31 @@
 The table is **closed**: a rule may only use what it defines. This file is the human
 readable index of `src/nightwatch/features/registry.py`, which is the authoritative copy.
 
+Source: `problem_set/Night_Watch_Rule_Language.pdf` section 2, pages 9–15.
+
 Status legend: `T` transcribed from the PDF, `P` pending.
+
+## Coverage at a glance
+
+| Group | Count |
+|---|---|
+| Event types | 12 |
+| Event fields (`event.*`) | 36 |
+| Built-in facts | 8 |
+| Features (`f.*`) | 37 rows — 34 plain keywords plus 3 `{N}` families that cover 47 concrete keywords |
+| Outcome words | 12 |
+
+Every keyword below is marked `T` — transcribed from the PDF and checked against the
+Meaning column. The three `{N}` families stand for these concrete keywords:
+
+| Family | Expands to |
+|---|---|
+| `f.failed_logins_{N}m` | `f.failed_logins_20m`, `f.failed_logins_30m`, `f.failed_logins_45m`, `f.failed_logins_60m` |
+| `f.out_count_{N}m` | `f.out_count_10m`, `f.out_count_15m`, `f.out_count_20m`, `f.out_count_25m`, `f.out_count_30m` |
+| `f.out_sum_{N}m` | `f.out_sum_15m`, `f.out_sum_30m`, `f.out_sum_60m`, `f.out_sum_90m` |
+
+No other window is defined for those families — a rule naming any other `N` is
+speaking about something the table does not define, so its leaf reads a missing fact.
 
 ## Event types
 

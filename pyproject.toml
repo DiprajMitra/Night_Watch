@@ -21,6 +21,8 @@ dev = [
     "ruff>=0.6",
     "mypy>=1.11",
     "pre-commit>=3.8",
+    "types-python-dateutil>=2.9",
+    "types-requests>=2.32",
 ]
 
 [build-system]
@@ -34,6 +36,10 @@ packages = ["src/nightwatch"]
 pythonpath = ["src"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "slow: exhaustive replays and permutation sweeps; run with `pytest -m slow`",
+]
 
 [tool.ruff]
 line-length = 100
@@ -55,3 +61,18 @@ plugins = ["pydantic.mypy"]
 [[tool.mypy.overrides]]
 module = ["tests.*"]
 ignore_errors = true
+
+[tool.coverage.run]
+branch = true
+source = ["nightwatch"]
+
+[tool.coverage.report]
+# The service modules are not imported yet (no service code at this stage), so
+# coverage has nothing to report. That is not a failure.
+fail_under = 0
+show_missing = true
+skip_covered = false
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+]

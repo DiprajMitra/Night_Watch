@@ -125,18 +125,23 @@ def event(seq: int) -> dict[str, Any]:
     return by_seq()[seq]["event"]
 
 
-def ruleset_r1() -> dict[str, Any]:
+def ruleset_R1() -> dict[str, Any]:
     """The ruleset carried by SESSION_START (seq 1)."""
     return event(1)["config"]["rules"]
 
 
-def ruleset_r2() -> dict[str, Any]:
+def ruleset_R2() -> dict[str, Any]:
     """The ruleset carried by RULES_UPDATE (seq 5)."""
     return event(5)["rules"]
 
 
+# Lower-case aliases, kept so existing callers keep working.
+ruleset_r1 = ruleset_R1
+ruleset_r2 = ruleset_R2
+
+
 def english(rule_id: str, version: str) -> str:
-    for rule in ruleset_r1()["rules"] if version == "R-1" else ruleset_r2()["rules"]:
+    for rule in ruleset_R1()["rules"] if version == "R-1" else ruleset_R2()["rules"]:
         if rule["id"] == rule_id:
             return rule["text"]
     raise KeyError(f"{rule_id} not in ruleset {version}")

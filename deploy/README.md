@@ -13,20 +13,116 @@ and that state must survive for the whole 48-hour evaluation window.
 | Vercel serverless functions | **No.** State is lost between invocations; Hobby caps at 10 concurrent executions; instances are not kept warm. |
 | Vercel + Docker container | **No.** The Container runtime is beta and runs as a Vercel Function — same stateless model. |
 | Cloudflare Workers / AWS Lambda | **No.** Same reason. |
-| **Render (free)** | **No.** Spins down after **15 minutes without inbound traffic**; restart takes **~1 minute**. The spin-down wipes in-memory session state and the cold start blows the 8-second per-request budget. |
+| **Render (free) + keep-alive cron** | **Yes — with the keep-alive.** Free spins down after 15 min idle, but an external HTTP request counts as inbound activity, so a 5-minute cron ping holds it resident. See below. |
+| **Render (free), no keep-alive** | **No.** The spin-down wipes in-memory session state and the ~1 min cold start blows the 8-second per-request budget. |
 | Fly.io (free) | **Not free.** The free allowance is effectively gone for new orgs; an always-on VM is ~USD 2.19/month. |
 | Oracle Cloud Always Free | **Unavailable.** The always-free signup tier is closed to new signups. |
 | **Koyeb (free, scale-to-zero OFF)** | **Yes.** A real container, not a function. 1 vCPU / 512 MB / 2000 MB disk, Docker supported, own HTTPS hostname. Disable scale-to-zero or it behaves like Render free. |
 | **A persistent VM** | **Yes.** This is the target. |
 
-## Recommended: Koyeb free tier (scale-to-zero OFF) + Docker
+## Recommended: Render free tier + a keep-alive cron job
+
+This is the recommended path because it needs no card, no domain, and no
+persistent VM — and because the thing that disqualifies Render free (the
+spin-down) is **defeatable with a cron job you can run**.
+
+**The mechanism.** Render's free services spin down after **15 minutes without
+inbound traffic**, and an external HTTP request *counts* as inbound activity. A
+cron job that pings `/health` every 5 minutes therefore holds the service
+resident indefinitely, with no cold start during the evaluation window.
+
+**The one rule.** The keep-alive must run **outside** the Render service. A
+sleeping service cannot ping itself awake, and waking it still costs a minute.
+Put it on a separate free cron service, a GitHub Actions schedule, or any
+always-on machine.
+
+**The residual risk.** If the keep-alive stops for 15+ minutes (a laptop sleeps,
+a cron provider has an outage, the URL changes), the service sleeps and the next
+real request pays a ~1 min cold start. The grader's budget is 8 s per request,
+so that request times out. To bound this, set up the keep-alive **before**
+submitting and verify it works with the 20-minute test below.
+
+### 1. Create the service
+
+1. Sign up at <https://render.com/> (GitHub or Google sign-in).
+2. **New → Web Service**, connect your private repo, or use **Existing Image**.
+3. **Runtime: Docker** — Render reads the `Dockerfile` at the repo root, so the
+   docker context must be the repo root.
+4. **Instance count: 1.**
+5. **Health check path: `/health`.**
+6. Region: closest to the grader.
+7. `deploy/render.yaml` encodes all of this if you prefer the Blueprint UI.
+
+### 2. Environment
+
+```
+NIGHTWATCH_ENV=production
+NIGHTWATCH_WORKERS=1
+NIGHTWATCH_SESSION_TTL_SECONDS=172800
+NIGHTWATCH_MAX_BODY_BYTES=262144
+NIGHTWATCH_MAX_CONCURRENT_REQUESTS=64
+NIGHTWATCH_RATE_LIMIT_PER_MINUTE=120
+```
+
+### 3. Set up the keep-alive
+
+On whatever machine can run cron:
+
+```bash
+crontab -e
+# every 5 minutes, far below Render's 15-minute threshold
+*/5 * * * * /home/artim/Projects/Ruet_Project/scripts/keepalive.sh https://<your-service>.onrender.com >> /tmp/nightwatch-keepalive.log 2>&1
+```
+
+Confirm it is running and succeeding:
+
+```bash
+tail -f /tmp/nightwatch-keepalive.log
+# 2026-12-10T19:40:00Z ok https://<your-service>.onrender.com (200)
+```
+
+**Verify the keep-alive actually prevents the spin-down.** This is the one check
+that matters and it costs 20 minutes of waiting:
+
+```bash
+# 1. ping it
+./scripts/keepalive.sh https://<your-service>.onrender.com
+# 2. wait 20 minutes, then measure - if the service slept, this is slow
+time curl -s -o /dev/null -w '%{http_code}\n' https://<your-service>.onrender.com/health
+```
+
+If the second call is slow, the keep-alive is not reaching Render. Fix that
+before submitting.
+
+### 4. Build and push the image (if deploying from a registry instead of the repo)
+
+```bash
+docker build -t docker.io/<you>/nightwatch:latest .
+docker login
+docker push docker.io/<you>/nightwatch:latest
+```
+
+### 5. Verify
+
+```bash
+curl -s https://<your-service>.onrender.com/health
+# {"status":"ok"}
+./scripts/smoke_test.sh https://<your-service>.onrender.com
+```
+
+The smoke test replays the whole practice night against the live URL and fails loudly
+on any mismatch. **Run it before every submission and before going to bed.**
+
+---
+
+## Alternative: Koyeb free tier (scale-to-zero OFF) + Docker
 
 Koyeb's free tier runs a **real container**, not a serverless function: 1 vCPU /
 512 MB RAM / 2000 MB disk, Docker support, and an automatic public HTTPS hostname.
 That is enough for this workload.
 
 **The one setting that decides whether it works: scale-to-zero must be OFF.**
-A sleeping instance loses every session's state, and its cold start threatens the
+A sleeping instance loses all session's state, and its cold start threatens the
 8-second per-request budget. This is exactly what disqualifies Render free.
 
 ### 1. Create the service

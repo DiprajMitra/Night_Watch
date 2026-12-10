@@ -1,8 +1,8 @@
 # Render Blueprint for Night Watch.
 #
-# WARNING — READ BEFORE USING
-# ---------------------------------------------------------------------------
-# Render's FREE web services spin down after 15 minutes without inbound traffic
+# HOW TO USE THIS
+# ---------------
+# Render's free web services spin down after 15 minutes without inbound traffic
 # and take roughly 1 minute to start again. Night Watch keeps every session's
 # state (balances, hold reservations, freezes, history) in the memory of one
 # long-running process. A spin-down destroys that state, so a night that is
@@ -12,17 +12,21 @@
 # The grader's per-request budget is 8 seconds. A ~1 minute cold start blows it
 # ("Timeout. Every check on that event fails").
 #
-# So this file is provided for completeness, and it is configured for the
-# RESOURCE SPEC (1 instance, health check on /health) — but on the FREE plan it
-# is NOT a safe host for this service.
+# THIS FILE IS THEREFORE ONLY SAFE WITH A KEEP-ALIVE.
 #
-# It becomes safe if EITHER:
-#   (a) you move session state into an always-available external store
-#       (Upstash Redis) with atomic transitions — see DESIGN.md 10.2; or
-#   (b) you use a paid Render plan where the service stays resident.
+# Render's spin-down is driven purely by inbound traffic, and an external HTTP
+# request counts as inbound activity. A cron job pinging /health every 5 minutes
+# holds the service resident for the whole 48-hour evaluation window. See
+# scripts/keepalive.sh for the probe and the crontab line.
 #
-# For a FREE persistent host, use Koyeb with scale-to-zero OFF instead — see
-# deploy/README.md, and docs/DESIGN.md 10.1 for the full host comparison.
+# The keep-alive MUST run somewhere OTHER than this Render service.
+#
+#   */5 * * * * /path/to/scripts/keepalive.sh https://<service>.onrender.com
+#
+# Use `plan: starter` (paid, $7/mo) if you would rather not depend on a cron
+# job being alive for 48 hours.
+#
+# See deploy/README.md for the full host comparison and the alternatives.
 # ---------------------------------------------------------------------------
 
 services:
@@ -31,7 +35,7 @@ services:
     runtime: docker
     dockerfilePath: ./Dockerfile
     dockerContext: .
-    plan: starter          # paid & resident. Change to `free` only with an external state store.
+    plan: free
     region: singapore     # closest to the grader
     instanceCount: 1      # ONE instance. More than one splits session state across processes.
 

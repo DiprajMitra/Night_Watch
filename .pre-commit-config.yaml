@@ -1,0 +1,27 @@
+# Night Watch - Byte City / RUET CSE Fest 2K27 / Mission 01
+#
+# The team must not be able to commit broken code by accident. Every hook here is
+# a gate: ruff for lint, ruff-format for style, mypy for types. `make check` runs
+# the same three, so a commit that passes the hooks also passes CI.
+#
+# Install once with:  make install && .venv/bin/pre-commit install
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6
+    hooks:
+      - id: ruff
+        args: [--fix]
+      - id: ruff-format
+
+  - repo: https://github.com/pre-commit/mirrors-mypy
+    rev: v1.11.2
+    hooks:
+      - id: mypy
+        files: ^src/nightwatch/
+        args: [--strict, --config-file=pyproject.toml]
+        additional_dependencies:
+          - pydantic>=2.7
+          - pydantic-settings>=2.4
+          - structlog>=24.4
+          - orjson>=3.10
+          - fastapi>=0.115

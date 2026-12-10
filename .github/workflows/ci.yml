@@ -36,3 +36,7 @@ jobs:
 
       - name: Test
         run: pytest -q --cov=nightwatch --cov-report=term-missing
+
+      # The same gate a developer runs locally, so a green commit is green here.
+      - name: make check
+        run: make check
