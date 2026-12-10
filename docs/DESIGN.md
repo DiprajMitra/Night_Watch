@@ -714,21 +714,6 @@ that sleeps.
 | **Koyeb (free)** | 1 vCPU / 512 MB / 2000 MB disk. Supports Docker and scale-to-zero — **turn scale-to-zero OFF**. | **Conditional** |
 | **A persistent VM** | Always on, in-memory state intact. | **Yes** |
 
-**Why Render is specifically disqualified**, even though it is otherwise a good host:
-
-1. **The 15-minute idle spin-down destroys in-memory session state.** The service
-   keeps per-session state — balances, hold reservations, freezes, event history —
-   in process memory. When Render stops the instance, that state is gone. If a
-   session is mid-night when the instance stops, every subsequent event for that
-   night is answered from an empty ledger: wrong balances, wrong decisions, wrong
-   features. The scoring is *graded against our own night*, so one truncated night
-   does not just lose that night — it cascades.
-2. **The ~1 minute cold start exceeds the 8-second per-request budget.** The first
-   request after an idle period would time out, and *"Timeout. Every check on that
-   event fails, and the event has no effect on your money."*
-3. **There is no way to keep it warm for free.** The supported way to avoid the
-   spin-down is a paid instance.
-
 > **Unless you can guarantee continuous traffic, Render's free tier is not safe for
 > this service.**
 
