@@ -14,13 +14,15 @@ from __future__ import annotations
 
 import uvicorn
 
+from nightwatch.api.app import app
 from nightwatch.config import configure_logging, settings
 
 
 def main() -> None:
     """Start the server.
 
-    The worker count is forced to 1, whatever the environment says, because
+    The worker count is the setting's, and the setting only accepts 1 - the
+    validator rejects anything else before the server ever starts - because
     the session state lives in this process's memory.
 
     Returns:
@@ -31,7 +33,7 @@ def main() -> None:
         "nightwatch.api.app:app",
         host=settings.host,
         port=settings.port,
-        workers=1,
+        workers=settings.workers,
         log_level=settings.log_level.lower(),
         access_log=False,
     )
@@ -42,5 +44,6 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "app",
     "main",
 ]

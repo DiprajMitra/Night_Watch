@@ -129,6 +129,37 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Night 0 replay (`tests/integration/test_night0_replay.py`): the whole
   practice night, delivered in the pack's order `[1, 2, 5, 6, 7, 4, 3]` and
   answered field by field against the pack's own expected bodies.
+- The HTTP layer (`src/nightwatch/api/`):
+  - `schemas.py`: the envelope and every event type, parsed STRICTLY — an
+    amount is an integer and never a float or a boolean, because Python's
+    `bool` is an `int` subclass and a naive check would accept `true` where
+    an amount belongs. The pack's timestamp shape `YYYY-MM-DDTHH:MM:SS+06:00`
+    is matched exactly; a `Z` suffix, a naive timestamp or fractional seconds
+    are INVALID_FIELD.
+  - `errors.py`: the wire-code to HTTP-status table of Problem Statement
+    section 8.4, and the exact precedence
+    `MALFORMED_JSON -> MISSING_FIELD -> INVALID_FIELD -> UNKNOWN_TYPE ->
+    UNKNOWN_SESSION -> UNKNOWN_ACCOUNT -> PAYLOAD_MISMATCH -> STALE_SEQ`.
+    Every error body is exactly `{"error":"<CODE>"}`.
+  - `app.py`: `GET /health` (which reads no session state, so it answers
+    while other requests are in flight) and `POST /decide`, which reads the
+    body as RAW JSON so a malformed body is MALFORMED_JSON rather than a
+    framework 422. The three guards of DESIGN.md section 18 — the rate
+    limit, the concurrency cap and the body cap — are middlewares.
+    Every request logs one structured line at INFO carrying the session id,
+    the seq, the type, the decision, the matched rules and the duration; the
+    customer payload is never logged at INFO, and a catch-all handler turns
+    an unexpected error into a JSON 500 rather than an HTML page.
+  - `deps.py`: the lifespan, the session store and the background janitor that
+    evicts an idle night but never a live one.
+- The live-server test (`tests/integration/test_live_server.py`): the practice
+  night replayed through a REAL uvicorn server on a real port. The other
+  tests drive the app in-process through `httpx.ASGITransport`, which never
+  opens a socket; this one sends the night's deliveries over real HTTP and
+  compares every answer with the pack's. It is the test that would catch a
+  defect that only shows up over a socket — a middleware ordering that
+  depends on the transport, a streamed rather than sent response, a
+  keep-alive problem, a body read twice.
 
 ### Changed
 - `scripts/replay_night.py`: removed dead code in the wave-ordering helper and
@@ -150,6 +181,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   answers are written that way and the map goes on the wire as a JSON object.
   `compute_evaluation_facts` adds the `event.*` paths the rules read, which
   the RESPONSE deliberately does not echo.
+- `src/nightwatch/main.py`: the worker count now comes from the settings
+  instead of being hardcoded, so the field the validator enforces is also the
+  field the entrypoint uses. The validator still rejects anything but one
+  worker: the session state lives in this process's memory.
+- `src/nightwatch/config.py`: `NIGHTWATCH_SESSION_TTL_SECONDS` defaults to
+  172800 (48 h), and every field is read by the code that enforces it.
 
 ### Notes
 - The service is stateful by design and therefore targets a persistent VM with a

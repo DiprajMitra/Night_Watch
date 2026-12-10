@@ -22,19 +22,19 @@ install:
 	$(PY) -m pip install -e ".[dev]"
 
 lint:
-	ruff check .
+	$(PY) -m ruff check .
 
 format:
-	ruff format .
+	$(PY) -m ruff format .
 
 typecheck:
-	mypy src/nightwatch
+	$(PY) -m mypy src/nightwatch
 
 test:
-	pytest -q
+	$(PY) -m pytest -q
 
 coverage:
-	pytest -q --cov=nightwatch --cov-report=term-missing
+	$(PY) -m pytest -q --cov=nightwatch --cov-report=term-missing
 
 replay:
 	$(PY) scripts/replay_night.py $(NIGHT) --base $(BASE)
