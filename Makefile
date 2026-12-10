@@ -1,5 +1,5 @@
 # Night Watch - Byte City / RUET CSE Fest 2K27 / Mission 01
-.PHONY: help install lint format typecheck test replay smoke keepalive check clean
+.PHONY: help install lint format typecheck test coverage replay smoke keepalive check clean
 
 PY ?= python3
 BASE ?= http://127.0.0.1:8000
@@ -11,6 +11,7 @@ help:
 	@echo "make format    - ruff format"
 	@echo "make typecheck - mypy (strict) on src/"
 	@echo "make test      - pytest"
+	@echo "make coverage  - pytest with a coverage report"
 	@echo "make replay    - replay the practice night against BASE"
 	@echo "make smoke     - replay the practice night against a live URL (BASE=...)"
 	@echo "make keepalive - ping BASE once (keeps a sleeping host awake)"
@@ -32,6 +33,9 @@ typecheck:
 test:
 	pytest -q
 
+coverage:
+	pytest -q --cov=nightwatch --cov-report=term-missing
+
 replay:
 	$(PY) scripts/replay_night.py $(NIGHT) --base $(BASE)
 
@@ -44,5 +48,5 @@ keepalive:
 check: lint typecheck test
 
 clean:
-	rm -rf .pytest_cache .ruff_cache .mypy_cache
+	rm -rf .pytest_cache .ruff_cache .mypy_cache .coverage coverage.xml
 	find . -type d -name __pycache__ -prune -exec rm -rf {} +

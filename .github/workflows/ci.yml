@@ -35,7 +35,15 @@ jobs:
         run: mypy src/nightwatch
 
       - name: Test
-        run: pytest -q --cov=nightwatch --cov-report=term-missing
+        run: pytest -q --cov=nightwatch --cov-report=term-missing --cov-report=xml
+
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage.xml
+          if-no-files-found: ignore
 
       # The same gate a developer runs locally, so a green commit is green here.
       - name: make check
