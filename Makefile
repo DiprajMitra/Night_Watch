@@ -1,0 +1,44 @@
+# Night Watch - Byte City / RUET CSE Fest 2K27 / Mission 01
+.PHONY: help install lint format typecheck test replay smoke check clean
+
+PY ?= python3
+BASE ?= http://127.0.0.1:8000
+NIGHT ?= problem_set/Night_Watch_Night_0.json
+
+help:
+	@echo "make install   - install the package with dev extras"
+	@echo "make lint      - ruff check"
+	@echo "make format    - ruff format"
+	@echo "make typecheck - mypy (strict) on src/"
+	@echo "make test      - pytest"
+	@echo "make replay    - replay the practice night against BASE"
+	@echo "make smoke     - replay the practice night against a live URL (BASE=...)"
+	@echo "make check     - lint + typecheck + test"
+	@echo "make clean     - remove caches"
+
+install:
+	$(PY) -m pip install -e ".[dev]"
+
+lint:
+	ruff check .
+
+format:
+	ruff format .
+
+typecheck:
+	mypy src/nightwatch
+
+test:
+	pytest -q
+
+replay:
+	$(PY) scripts/replay_night.py $(NIGHT) --base $(BASE)
+
+smoke:
+	./scripts/smoke_test.sh $(BASE)
+
+check: lint typecheck test
+
+clean:
+	rm -rf .pytest_cache .ruff_cache .mypy_cache
+	find . -type d -name __pycache__ -prune -exec rm -rf {} +

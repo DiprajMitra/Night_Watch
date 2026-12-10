@@ -1,0 +1,31 @@
+# Caddy in front of Night Watch.
+#
+# Caddy obtains a free, automatically-renewed Let's Encrypt certificate for the
+# domain, so the public URL is a real, permanent HTTPS URL - not an expiring
+# tunnel.
+#
+# Install:
+#   sudo cp deploy/caddy/Caddyfile /etc/caddy/Caddyfile
+#   sudo systemctl reload caddy
+
+nightwatch.example.com {
+    encode zstd gzip
+
+    # The grader allows 8 s per /decide request. Do not cut it short.
+    reverse_proxy 127.0.0.1:8000 {
+        transport http {
+            dial_timeout 5s
+            response_header_timeout 30s
+        }
+    }
+
+    header {
+        Server "nightwatch"
+        -X-Powered-By
+    }
+
+    log {
+        output file /var/log/caddy/nightwatch.log
+        format json
+    }
+}

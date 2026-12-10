@@ -1,0 +1,39 @@
+# Night Watch - BYTE CITY / RUET CSE Fest 2K27 / Mission 01
+#
+# Install:
+#   sudo cp deploy/systemd/nightwatch.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now nightwatch
+#
+# IMPORTANT: exactly one worker process. The service keeps per-session state in
+# process memory; multiple workers would split sessions across separate memories
+# and every multi-request night would diverge.
+
+[Unit]
+Description=Night Watch rule engine API
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=3
+# Do not give up: the evaluation window is 48 hours and a crash must not end it.
+StartLimitIntervalSec=0
+
+WorkingDirectory=/opt/nightwatch
+ExecStartPre=-/usr/bin/docker compose pull
+ExecStartPre=-/usr/bin/docker compose up -d
+ExecStart=/usr/bin/docker compose logs -f nightwatch
+
+ExecStop=/usr/bin/docker compose down
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

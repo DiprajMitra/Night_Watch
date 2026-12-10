@@ -1,0 +1,904 @@
+# Night Watch — Design Contract
+
+**BYTE CITY · RUET CSE Fest 2K27 · Mission 01 (online preliminary)**
+
+This document is the single source of truth for the implementation. Every module below is
+built against this contract. When in doubt, the PDF problem pack wins; where the pack is
+ambiguous, the resolved reading is recorded here with its rationale.
+
+---
+
+## 0. What we are building
+
+A stateful HTTP service that emulates Byte City Bank's real-time fraud rule desk.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET  | `/health` | `{"status":"ok"}`, HTTP 200, must respond within 90 s of grader's first call |
+| POST | `/decide` | One event in, one decision out. Every event type uses this route. |
+
+Deployed at a **public HTTPS URL** on our own hosting. Grader sees HTTP only. No frontend.
+
+### The four hard parts
+
+1. **Spoken rules.** Rules arrive as natural English (`rules[].text`) and are replaced
+   mid-night by `RULES_UPDATE`. We must compile English → condition tree over a *fixed*
+   keyword table. There is no keyword the text may invent.
+2. **Money is real.** Balances, reservations, credits, freezes — the ledger must be exact.
+3. **The delivery is messy.** Events arrive out of order, duplicated, late, or never.
+   We must re-order each night ourselves and never wait forever.
+4. **Mistakes have consequences.** Letting an attack through means the same crew comes back
+   later the same night. Every Taka saved or lost counts.
+
+---
+
+## 1. Scoring model — what actually earns points
+
+100 marks total. Each graded field of each response is one *check*. Dimension marks =
+`marks × (checks passed / checks in dimension)`.
+
+| Dimension | Marks | What it demands |
+|---|---|---|
+| Facts & features | 18 | `facts` map must contain **exactly** the right keys with **exactly** the right values |
+| Rule engine | 14 | English → conditions → correct `decision`/`reason_codes`/`matched_rules`/`actions` |
+| Concurrency | 12 | Several nights at once; no cross-talk; no lost updates on balances |
+| Out-of-order handling | 12 | Buffer + reorder by `seq`; replay affected events |
+| Consequences (Taka) | 12 | Ledger + freeze + hold-reserve must be right, or the whole night diverges |
+| Ledger | 10 | `balance_after`, credits, reservations |
+| Idempotency | 9 | Same `seq` twice → byte-identical stored answer; never double-apply money |
+| Validation | 7 | Exact 400/409/422 error codes |
+| Isolation | 6 | Nights fully isolated; no state leaks between `session_id`s |
+
+**Critical:** scoring is *graded against our own night*. A wrong answer makes the night
+diverge and every later event is compared against what a correct service would have
+produced. One early mistake is paid for many times over. **Early events matter most.**
+
+### Graded response fields
+
+`decision`, `reason_codes[]`, `matched_rules[]`, `actions[]`, `balance_after`,
+and **every value inside `facts`**. `explanation` is *not* scored but is required on
+money events.
+
+---
+
+## 2. The request contract
+
+### Envelope (every event)
+
+```json
+{
+  "session_id": "S-014",
+  "seq": 1,
+  "type": "LOGIN",
+  "ts": "2026-12-10T22:40:00+06:00",
+  "received_at": "2026-12-10T22:40:02+06:00",
+  "...type-specific fields..."
+}
+```
+
+* `session_id` — one simulated night. **State is per `session_id`. Nothing carries over.**
+* `seq` — the event's identity and its place in the night, `1..N`. `seq = 1` is always
+  `SESSION_START`, `seq = N` is always `SESSION_END`.
+* `ts` — when it *happened*. Strictly increasing with `seq`.
+* `received_at` — when the server received it. **Never earlier than `ts`.** May be far
+  later (network delay) — so it is useless for ordering. No rule and no pipeline step
+  uses it.
+
+Timestamps are always `YYYY-MM-DDTHH:MM:SS+06:00` — whole seconds, Bangladesh time.
+
+Fields not listed in the pack may appear on any event. **Ignore them.**
+
+### Event types and their fields
+
+| Type | Fields besides envelope |
+|---|---|
+| `SESSION_START` | `config` |
+| `SESSION_END` | — |
+| `RULES_UPDATE` | `rules` (a complete new ruleset, in English) |
+| `LOGIN` | `customer`, `device_id`, `geo`, `success` |
+| `SIM_SWAP` | `customer` |
+| `DEVICE_CHANGE` | `customer`, `old_device_id`, `new_device_id` |
+| `PASSWORD_RESET` | `customer`, `device_id`, `method` |
+| `BENEFICIARY_ADD` | `customer`, `beneficiary` |
+| `TRANSFER` | `customer`, `account_id`, `amount`, `rail`, `device_id`, `geo`, `counterparty`, `memo` (opt) |
+| `MFS_CASHOUT` | `customer`, `account_id`, `amount`, `agent_id`, `geo`, `memo` (opt) |
+| `CARD_TXN` | `customer`, `account_id`, `amount`, `card_id`, `merchant`, `entry_mode` |
+| `BILL_PAY` | `customer`, `account_id`, `amount`, `biller_category` |
+| `SALARY_CREDIT` | `customer`, `account_id`, `amount`, `source` |
+| `REMITTANCE_IN` | `customer`, `account_id`, `amount`, `source_country` |
+| `ANALYST_VERDICT` | `ref_seq`, `verdict` |
+
+`memo` is the only nullable/absent field. Everything else listed is required.
+
+### Blocks
+
+* `customer`: `id`, `segment`, `age_band`, `account_age_days`, `last_active_days`,
+  `avg_monthly_out`, `home_geo`. **Profile never changes within a night** even though it
+  is repeated on every event. Each customer owns exactly one account.
+* `counterparty`: `account_id`, `bank`, `name`, `first_seen` (`YYYY-MM-DD` or `null`).
+  **The key `first_seen` itself is required** — `null` means never paid before.
+* `beneficiary`: `account_id`, `bank`, `name`.
+* `merchant`: `id`, `category`, `country`.
+* `config` (`SESSION_START`): `night_start`, `night_end`, `hold_capacity_per_hour`,
+  `gap_timeout_ms`, `accounts` (`account_id`, `customer_id`, `balance`), `rules`.
+
+---
+
+## 3. The response contract
+
+### Every valid event
+
+```json
+{
+  "decision": "APPROVE|HOLD|DECLINE|ACK",
+  "reason_codes": ["NONE"],
+  "matched_rules": [],
+  "actions": [],
+  "balance_after": 65000,
+  "facts": { "f.mins_since_sim_swap": 15 },
+  "explanation": "..."
+}
+```
+
+* `decision` — `APPROVE`/`HOLD`/`DECLINE` for money-out events; `APPROVE` for money-in;
+  `ACK` for everything else.
+* `reason_codes` — from the matched rules, or one system code from the pipeline.
+  `["NONE"]` when there is nothing to report.
+* `matched_rules` — rule ids in evaluation order. `[]` if no rule matched or none were
+  evaluated.
+* `actions` — `[]`, or one `FREEZE` action:
+  `{"type":"FREEZE","account_id":"A-113"}`.
+* `balance_after` — available balance of `account_id` after this event. **Money events
+  only**; omit otherwise.
+* `facts` — see §6. Money events only.
+* `explanation` — human-readable. **Required on every money event.** Not scored.
+
+### Every non-money event
+
+```json
+{"decision":"ACK","reason_codes":["NONE"],"matched_rules":[],"actions":[]}
+```
+
+Exactly this. No `balance_after`, no `facts`.
+
+### Error responses
+
+An error has a status **and** a body `{"error":"<CODE>"}`. Both are graded.
+
+| Status | error | When |
+|---|---|---|
+| 400 | `MALFORMED_JSON` | Body is not valid JSON, or not a JSON object |
+| 400 | `MISSING_FIELD` | A required field is absent, or present with value `null` |
+| 400 | `INVALID_FIELD` | Wrong type or impossible value: non-integer or non-positive amount, unknown rail, malformed timestamp, etc. |
+| 400 | `UNKNOWN_TYPE` | `type` is not one of the event types |
+| 400 | `UNKNOWN_SESSION` | `session_id` has had no `SESSION_START` |
+| 400 | `UNKNOWN_ACCOUNT` | A money event's `account_id`, or the `counterparty.account_id` of an INTERNAL transfer, is not in `config.accounts` |
+| 409 | `PAYLOAD_MISMATCH` | A `seq` already arrived with a different payload |
+| 409 | `STALE_SEQ` | An event arrives after the night has already moved past its `seq` without it |
+| 422 | `COMPILATION_FAILED` | Could not turn the English of a valid `SESSION_START`/`RULES_UPDATE` into rules |
+
+**Each invalid test event has exactly one problem.** An invalid event (400) changes no
+state, is not stored, and does not take its `seq`'s turn: the grader later sends a valid
+event with that `seq`, or never does. A 422 **does** take its `seq`'s turn.
+
+**Error precedence:** the first applicable code in the order the pack lists them, with
+structural checks (`MALFORMED_JSON` → `MISSING_FIELD` → `INVALID_FIELD` → `UNKNOWN_TYPE`)
+before session checks (`UNKNOWN_SESSION` → `UNKNOWN_ACCOUNT`) before seq checks
+(`PAYLOAD_MISMATCH` → `STALE_SEQ`).
+
+---
+
+## 4. The rule language (companion document)
+
+### Ruleset shape
+
+```json
+{
+  "version": "R-1",
+  "default": {"decision":"APPROVE","reason":"NONE"},
+  "rules": [
+    {"id":"R-ATO-02","priority":10,"enabled":true,"text":"If the customer's SIM was swapped ..."}
+  ]
+}
+```
+
+Only `version`, `default`, and each rule's `id`, `priority`, `enabled` are JSON. The
+condition, outcome and stop flag live inside `text`.
+
+* `priority` — **lower is evaluated first**. Ties broken by `id` ascending (codepoint order).
+* `enabled: false` → the rule is skipped **completely** (its facts are not read and do not
+  appear in the `facts` map).
+* `default` — used when no rule matches.
+
+### Compiled rule shape (our internal representation)
+
+```json
+{
+  "id": "R-ATO-02",
+  "priority": 10,
+  "when": { "fact": "f.mins_since_sim_swap", "op": "lte", "value": 60 },
+  "then": { "decision":"DECLINE", "reason":"ACCOUNT_TAKEOVER", "freeze": true },
+  "stop": true
+}
+```
+
+Condition forms:
+
+| Form | True when |
+|---|---|
+| `{"fact":f,"op":o,"value":v}` | The comparison of fact `f` with `v` by operator `o` is true |
+| `{"all":[c1,c2,...]}` | Every child is true. Empty `all` is **true**. |
+| `{"any":[c1,c2,...]}` | At least one child is true. Empty `any` is **false**. |
+| `{"not":c}` | The child is false |
+
+Every condition is exactly true or false. No third value, nothing raises.
+
+### Operators
+
+| Operator | value type | True when |
+|---|---|---|
+| `eq`, `neq` | same JSON type as the fact | Equal / not equal. Strings compared exactly, **case-sensitive**, no trimming. |
+| `gt`, `gte`, `lt`, `lte` | integer | Numeric comparison. The fact must be a number. |
+| `in`, `not_in` | array | The fact equals one / none of the elements. Empty array: `in` is false, `not_in` is true. |
+| `contains_any` | array of strings | After **Unicode NFC** normalisation and lower-casing **both sides**, the fact contains at least one element as a substring. Empty array → false. |
+| `is_missing` | ignored | The fact is missing or null. |
+
+**Wanted — missing facts and type mismatches.** For every operator except `is_missing`,
+the leaf is **false** if the fact is missing, null, or of a type the operator or value
+does not accept. This includes `neq` and `not_in`. A surrounding `not` does **not** turn
+that false into true. A fact that does not apply to the event (e.g. the merchant's
+category on a `TRANSFER`) is **missing** and counts as false for the leaf.
+
+**Types are strict.** JSON has strings, numbers and booleans, and **booleans are not
+numbers**. A rule saying "whether the payee is new equals the number 1" never matches,
+even when the payee is new.
+
+**Other details.** In `in`/`not_in`, an element of a different type never equals the fact.
+`contains_any` on a non-string fact is false. An **empty-string element matches any
+present string**. Every number in a ruleset and every numeric fact is a whole number and
+may exceed 32 bits.
+
+### Facts — three kinds
+
+1. **Event fields** — `event.<path>`, e.g. `event.amount`, `event.customer.segment`,
+   `event.merchant.category`, `event.counterparty.first_seen`.
+   A path absent from this event, or whose value is `null`, **is missing**.
+   An empty string `""` **is present**.
+   Arrays are not addressed.
+2. **Built-in facts** — see §6 table.
+3. **Features** — `f.<name>` — see §6 and §7.
+
+### Outcome words
+
+| Keyword | Said as |
+|---|---|
+| `APPROVE` | "approve" |
+| `HOLD` | "hold" (for the analysts) |
+| `DECLINE` | "decline" |
+| `ACCOUNT_TAKEOVER` | "account takeover" |
+| `MULE_ACTIVITY` | "mule activity" |
+| `SOCIAL_ENGINEERING_SCAM` | "social engineering scam" |
+| `CARD_TESTING` | "card testing" |
+| `DORMANT_REACTIVATION` | "dormant reactivation" |
+| `NONE` | "no fraud reason" |
+| freeze | "freeze the account" |
+| stop | "don't check any further rules" |
+| continue | "keep checking the rest" |
+
+The words "stop", "block", "reject", "flag" and "allow" are **never** used for an outcome.
+
+### How the desk speaks (§1.7 — the conventions we must honour)
+
+The wording is free and varies rule to rule; **only the meaning is fixed**. The desk always:
+
+* **Names** — never a code name (no fact, feature, field, event-type keyword, no rule id).
+  Every entity is named by its meaning and enough detail that exactly one keyword fits.
+  E.g. "the number of outgoing payments (transfers, MFS cash-outs, card payments or bill
+  payments) from the same account in the 10 minutes before this one" → `f.out_count_10m`.
+* **Numbers** — in digits, exactly as in the rule: `50000`, `60`, `-5`. Never spelled out,
+  rounded, abbreviated (`50k`, "an hour") or separated ("Taka", "minutes" may follow).
+* **Open text values** — memo words, names, places, merchant and biller categories, reset
+  methods — in double quotes, exactly, with case, spacing and Bangla kept.
+* **Published enum values** — rails, segments, age bands, entry modes, verdicts — may be
+  said in plain words that fit exactly one value: "sent by RTGS", "elderly customers",
+  "aged 60 or more" for `60+`.
+* **Types** — booleans are true/false, null is null. When a value's type differs from what
+  the fact holds, the type is named: "the number 1", "the string '7000'".
+* **Boundaries** — `gte`: "X or more", "at least X"; `lte`: "X or less", "no more than X";
+  `gt`: "more than X", "above X"; `lt`: "less than X", "under X", "below X".
+* **Not and missing** — `neq`: "is not equal to", "is something other than"; `not`: "it is
+  not the case that ..."; "once the whole group covers" (all); "is missing"; "is missing or
+  null". "Unless" is **never** used.
+* **Lists** — every element, in order: "is one of", "is none of"; also for a list of one
+  element. "is not equal to" is only used for `neq`; `contains_any`: "contains any of";
+  "An empty list or group is said as one, which is never true" → `all` of an empty list is
+  **true**, `any` of an empty list is **false**.
+* **Grouping** — never a bare "A and B or C". Nested `all`/`any` are said as "both ... and
+  ...", "either ... or ...", "all of these: ...", "any one of these: ...", or a spoken list
+  ("three things: ...").
+* **Nothing extra** — every part of the condition is said, and nothing else. No purpose
+  ("this one is about SIM swaps"), no extra condition.
+
+**Street tip:** the reason codes and memos may suggest what a rule is for. That is
+*context*; the text decides. Where the two differ, **enforce the text exactly**, even when
+it looks like a mistake. Adding fraud checks of your own makes your answers wrong.
+
+---
+
+## 5. The decision pipeline (§10.2)
+
+Every valid, **new** money event goes through these steps in order. The first step that
+produces a response ends the pipeline, **except steps 5–7 always follow step 4**.
+
+1. **Money coming in.** Credit the amount; respond `APPROVE` with `["NONE"]`. No rules.
+2. **Frozen account.** `account_id` is frozen → `DECLINE` with `["ACCOUNT_FROZEN"]`.
+3. **Funds.** Available balance lower than amount → `DECLINE` with `["INSUFFICIENT_FUNDS"]`.
+4. **Rule engine.** Evaluate the live ruleset.
+5. **Hold capacity.** If the decision is `HOLD` and this hour's capacity is used up: the
+   decision becomes `APPROVE` and `reason_codes` becomes `["HOLD_CAPACITY_EXCEEDED"]`.
+   `matched_rules` does **not** change.
+6. **Freeze.** If the final decision is `DECLINE` **and** any matched rule had
+   `"freeze": true`: `actions` = `[{"type":"FREEZE","account_id":"<account_id>"}]`.
+7. **Apply and store.** Apply the money effect, set `balance_after`, store the response
+   under its `seq`.
+
+Responses from steps 2 and 3 have `matched_rules: []` and `actions: []` and are stored like
+any other response. **Non-money events skip all of these steps.**
+
+### Money in, money out (§10.1)
+
+* Only `SALARY_CREDIT` and `REMITTANCE_IN` bring money in. Everything else that carries an
+  `amount` takes money out: `TRANSFER`, `MFS_CASHOUT`, `CARD_TXN`, `BILL_PAY`.
+* Each A- account starts the night with the balance in `config.accounts`.
+* The **available balance** is what is left after every approved debit, every reserved
+  hold and every credit so far.
+* `APPROVE` on a money-out event debits the amount.
+* `HOLD` **reserves** it, lowering the available balance until an analyst decides.
+* `DECLINE` changes nothing.
+* Money coming in is always credited, **even into a frozen account**.
+* An approved `INTERNAL` transfer credits the receiving A- account **immediately**. A held
+  one credits it only if an analyst later says `LEGIT`.
+
+---
+
+## 6. Built-in facts and features
+
+### Built-in facts
+
+| Fact | Type | Value |
+|---|---|---|
+| `account.balance` | integer | What the customer could still spend from `account_id` just before this event. Money-out events only. |
+| `txn.hour` | integer | The hour a clock in Dhaka showed when the event happened, 0–23. Money-out events only. |
+| `txn.geo_is_home` | boolean | `geo` is exactly `customer.home_geo`. Money-out events that carry a `geo`; missing on the others. |
+| `txn.amount_pct_of_monthly_avg` | integer | `floor(amount × 100 / max(1, avg_monthly_out))`. Money-out events only. |
+| `counterparty.is_new` | boolean | `first_seen` is null. Transfers only; missing on every other event. |
+| `counterparty.first_seen_days` | integer | How many days ago, counted on a calendar in Dhaka, the customer first paid this payee. Missing if `first_seen` is null. Transfers only. |
+| `counterparty.confirmed_fraud` | boolean | The analysts have confirmed this payee as a fraudster. Transfers only. |
+| `counterparty.mins_since_beneficiary_add` | integer | Full minutes that had passed when this event happened, since the customer last added this payee as a beneficiary (`beneficiary.account_id` == `counterparty.account_id`). Missing if never. Transfers only. |
+
+### Features
+
+Every feature is a keyword of the table; a rule reads it like any other fact. The table
+defines each one; there are no other features and a ruleset cannot declare its own.
+
+**Window convention:** "in the W minutes before this event (both ends of the window
+included)" means the event's `ts` lies in `[t − W, t]`, where `t` is this event's time.
+**"since" means whole minutes, rounded down.**
+
+**History scope.** A feature sees **every valid, non-duplicate event already processed in
+this night**, in `seq` order, **whatever decision it got**. Events never processed (lost,
+invalid, duplicated) are not in it. "Earlier" in the table means "in the history".
+
+**Key sharing.** A past event counts only if it has the same value as the current event at
+the feature's key (the same account, customer, card, device, payee). If the current event
+has no value for the key, the feature has no value. A past event with no value for the key
+never counts.
+
+**"The current event also counts if it qualifies."** Some features explicitly include the
+current event (e.g. `f.agents_90m`, `f.cp_senders_30m`, `f.payers_60m`,
+`f.senders_15m`, `f.senders_to_cp_60m`, `f.card_max_120m`). Others explicitly do not
+(e.g. `f.bills_20m`, `f.card_30m`, `f.card_cnt_5m`, `f.card_count_10m`, `f.card_txn_15m`,
+`f.cash_count_60m`, `f.cash_max_45m`, `f.cashouts_10m`, `f.cust_amt_60m`, `f.dev_big_60m`,
+`f.dev_fail_30m`, `f.dev_people_60m`, `f.devices_60m`, `f.failed_25m`, `f.failed_logins_{N}m`,
+`f.out_cnt_60m`, `f.out_count_{N}m`, `f.out_new_sum_90m`, `f.out_sum_30m_inc`,
+`f.out_sum_{N}m`, `f.small_card_10m`, `f.tr_max_60m`). **Follow the table literally.**
+
+**Missing vs zero.** Count-type features that find nothing are **0**. Max/last-type
+features that find nothing are **missing** (null) — `f.card_max_30m`, `f.card_max_120m`,
+`f.cash_max_45m`, `f.tr_max_60m`, `f.last_memo`, `f.last_out_memo`, `f.last_reset_method`,
+`f.mins_since_device_change`, `f.mins_since_fail`, `f.mins_since_login`, `f.mins_since_out`,
+`f.mins_since_reset`, `f.mins_since_sim_swap`, `f.new_device`.
+
+**The full feature list** (keyword → meaning) is in `problem_set/Night_Watch_Rule_Language.pdf`
+§2, pages 11–14. Transcribe it verbatim into `src/nightwatch/features/registry.py` as a
+data table, and let the compiler and the evaluator both read from that one table.
+
+**Summary of the table:**
+
+*Counts:* `f.agents_90m`, `f.bills_20m`, `f.card_30m`, `f.card_cnt_5m`, `f.card_count_10m`,
+`f.card_txn_15m`, `f.cash_count_60m`, `f.cashouts_10m`, `f.cp_senders_30m`, `f.cust_amt_60m`,
+`f.dev_big_60m`, `f.dev_fail_30m`, `f.dev_people_60m`, `f.devices_60m`, `f.failed_25m`,
+`f.failed_logins_{N}m` (N ∈ 20, 30, 45, 60), `f.out_cnt_60m`, `f.out_count_{N}m`
+(N ∈ 10, 15, 20, 25, 30), `f.payers_60m`, `f.senders_15m`, `f.senders_to_cp_60m`,
+`f.small_card_10m`.
+
+*Sums:* `f.cust_amt_60m` (sum of `event.amount` over transfers/logins of the same
+customer in 60 min — a transfer/login normally has no amount, so this is normally 0),
+`f.out_new_sum_90m`, `f.out_sum_30m_inc`, `f.out_sum_{N}m` (N ∈ 15, 30, 60, 90).
+
+*Maxes:* `f.card_max_30m`, `f.card_max_120m`, `f.cash_max_45m`, `f.tr_max_60m`.
+
+*Lasts:* `f.last_memo`, `f.last_out_memo`, `f.last_reset_method`, `f.new_device`.
+
+*Since:* `f.mins_since_device_change`, `f.mins_since_fail`, `f.mins_since_login`,
+`f.mins_since_out`, `f.mins_since_reset`, `f.mins_since_sim_swap`.
+
+### The `facts` map we return
+
+Every response that reached the rule engine carries the value of **every feature and every
+built-in fact that an enabled rule of the live ruleset reads**, computed for this event,
+with `null` for a missing value.
+
+* Do **not** echo `event.*` fields.
+* Do **not** include disabled rules' facts.
+* Do **not** include features no rule reads.
+* Names not in the keyword table are not graded; echo them as `null` or leave them out.
+* Each value is graded separately.
+* Responses that did not reach the rule engine may omit `facts` or send `{}`.
+
+**Verified against Night 0** — seq 6 (TRANSFER), live ruleset R-2 has R-ATO-02 and
+R-ATO-03 enabled, and the expected `facts` is exactly:
+
+```json
+{"f.mins_since_sim_swap":15,"counterparty.is_new":true,"f.out_count_10m":0,"f.failed_logins_45m":2}
+```
+
+R-ATO-02 reads `f.mins_since_sim_swap`, `counterparty.is_new`, `event.amount`,
+`f.out_count_10m`. R-ATO-03 reads `f.failed_logins_45m`, `f.mins_since_sim_swap`.
+`counterparty.first_seen_days` is **not** present (no rule reads it, and `first_seen` is
+null anyway). `txn.hour`, `txn.geo_is_home`, `txn.amount_pct_of_monthly_avg`,
+`account.balance` are **not** present (no rule reads them). Note `f.out_count_10m` is `0`,
+not missing, and `counterparty.is_new` is `true`.
+
+**Ordering of keys in the `facts` map does not matter** (JSON object).
+
+---
+
+## 7. Compiling English into rules
+
+This is the highest-risk component. A mistranslated rule loses the rule-engine dimension
+*and* corrupts the night (wrong decision → wrong Taka → wrong facts later).
+
+### Strategy: a deterministic grammar, not an LLM at runtime
+
+We compile at `SESSION_START` / `RULES_UPDATE` time, synchronously, inside the 8 s
+request budget. A hand-written, table-driven parser is the right tool:
+
+* The **keyword table** (§2 of the Rule Language PDF) is the complete closed vocabulary.
+  The compiler never accepts a word that is not a keyword or a plain-English synonym of
+  one.
+* Each keyword has a **plain-name → keyword** mapping plus a set of phrasings the desk
+  uses (from §1.7). We enumerate them.
+* The parser is a **recursive-descent parser over clause structure**:
+  split into outcome part + condition part; split condition on `all`/`any`/`not`
+  boundaries; each leaf is `(keyword, operator, value)`.
+* If anything cannot be resolved → **compile failure → 422 `COMPILATION_FAILED`**.
+
+### Splitting the text
+
+1. **Outcome part.** The text ends with the outcome: `approve it` / `hold it for the
+   analysts` / `decline it`; then optionally `as a <reason>`; then optionally
+   `and freeze the account`; then optionally `and don't check any further rules` /
+   `and keep checking the rest`.
+   * `stop` is present iff "don't check any further rules" appears.
+   * `freeze` is present iff "freeze the account" appears (only on DECLINE rules).
+   * The decision word is always said exactly once.
+   * Note the desk's varied phrasing: "decline it as an account takeover, freeze the
+   account, and don't check any further rules" vs "Decline it as an account takeover and
+   freeze the account when three things come together: ...". The outcome may come
+   **before** the condition, or **after** it, and may be split across the sentence.
+2. **Condition part.** Find the top-level connective structure.
+
+### Connective detection (the hard part)
+
+* `both ... and ...`, `all of these: ...`, `all three: ...` → `all`
+* `either ... or ...`, `any one of these: ...`, `at least one of ...` → `any`
+* `it is not the case that ...`, `not ...` → `not`
+* "X or more **or** Y" → `any` of two leaves
+* "X **and** Y **and** Z" → `all` of three leaves
+* "when three things come together: A, B, and C" → `all` of three leaves
+* A comma-separated spoken list after a colon → depends on the conjunction used.
+
+Nesting: "either the amount is 50000 Taka or more **or** the account has already sent 1 or
+more outgoing payments ... in the 10 minutes before this one" → `any` of two leaves,
+nested inside an `all` with the first two conjuncts.
+
+**Disambiguation of "or":** "the amount is 50000 Taka **or more**" is a *boundary
+comparison*, not a disjunction. Only a disjunction between two complete clauses is `any`.
+
+### Leaf parsing
+
+A leaf is `<name-phrase> <operator-phrase> <value-phrase>`, where `<name-phrase>` maps to
+exactly one keyword:
+
+* Built-in facts and features have **fixed** phrasings (from the table's "Meaning"
+  column, e.g. "the customer's latest SIM swap was 60 minutes ago or less" →
+  `f.mins_since_sim_swap` with `lte 60`). The desk's phrasing for these is close to the
+  table's own wording — **use the table's Meaning column as the canonical phrasing**.
+* `event.*` fields are named by meaning: "the amount" → `event.amount`; "the customer's
+  segment" → `event.customer.segment`; "the rail" → `event.rail`; "the payee's first seen
+  date" → `event.counterparty.first_seen`; "the merchant's category" →
+  `event.merchant.category`; etc.
+* Numbers: digits in the text; `X or more` → `gte`; `X or less` → `lte`; `more than X` →
+  `gt`; `less than X` → `lt`; `at least X` → `gte`; `no more than X` → `lte`; `exactly X`
+  → `eq`.
+* Open text values: double-quoted string.
+* Enum values: plain words → the enum member, e.g. "sent by RTGS" → `RTGS`;
+  "elderly customers" → `ELDERLY`; "aged 60 or more" → `60+`.
+* Booleans: `true`/`false`.
+* Lists: "is one of A, B, C" → `in [A,B,C]`; "is none of ..." → `not_in`.
+* `contains_any`: "contains any of ...".
+* `is_missing`: "is missing", "is missing or null".
+
+### Design for safety
+
+* **Never guess.** If a phrase maps to zero or to more than one keyword → compile
+  failure. A 422 costs one night; a wrong guess costs the night.
+* **Resolve ambiguity by the table's exact keyword set.** E.g. `f.out_count_10m` vs
+  `f.out_cnt_60m` differ by window and by what is counted — the table's Meaning column
+  disambiguates; both the count set and the window must match.
+* **Unit-test the compiler against the Night 0 ruleset.** The Rule Language PDF §1.7
+  gives the two compiled forms of R-ATO-02 and R-ATO-03 as the *expected output*. That is
+  our ground truth (see §8).
+* **Keep the compiled ruleset inspectable.** Log the compiled tree per rule id so a human
+  can diff it against the English in minutes, not hours.
+
+### The 422 semantics (§1.8)
+
+* **Success** → answer the plain ACK of §8 (`SESSION_START`/`RULES_UPDATE` are non-money
+  events).
+* **Failure** → `422 {"error":"COMPILATION_FAILED"}`. The event **still takes its seq's
+  turn**, and a duplicate of it also gets 422.
+* After a failed `SESSION_START`, the night exists with its `config` and accounts but
+  **no rules**. Every event that reaches the rule engine then gets the ruleset default.
+* After a failed `RULES_UPDATE`, the **previous ruleset stays in force**.
+* Compiling counts towards the 8 s budget of that request.
+
+---
+
+## 8. Ground truth we already have (Night 0)
+
+`problem_set/Night_Watch_Night_0.json` is one practice night (`P-03`, session `S-014`)
+with every delivery, its wave, and the exact expected status and body.
+
+It contains:
+
+* seq 1 `SESSION_START` with ruleset R-1 (one rule, `R-ATO-02`).
+* seq 2, 3 `LOGIN` (failed) — seq 3 arrives **out of order** (wave `ooo`, order `[4,3]`).
+* seq 4 `SIM_SWAP`.
+* seq 5 `RULES_UPDATE` → ruleset R-2: `R-ATO-02` **reworded** (same meaning, different
+  English) plus a new rule `R-ATO-03`.
+* seq 6 `TRANSFER` → expected `HOLD` / `ACCOUNT_TAKEOVER` / `["R-ATO-03"]` /
+  `balance_after: 65000` / the 4-entry `facts` map above.
+* seq 7 `SESSION_END`.
+
+**This is the canonical compiler test.** The Rule Language PDF §1.7 shows the compiled
+forms of both rules — our compiler must produce them.
+
+The expected compiled `R-ATO-02` (R-2 wording):
+
+```json
+{"id":"R-ATO-02","when":{"all":[
+  {"fact":"f.mins_since_sim_swap","op":"lte","value":60},
+  {"fact":"counterparty.is_new","op":"eq","value":true},
+  {"any":[
+    {"fact":"event.amount","op":"gte","value":50000},
+    {"fact":"f.out_count_10m","op":"gte","value":1}
+  ]}]},
+ "then":{"decision":"DECLINE","reason":"ACCOUNT_TAKEOVER","freeze":true},
+ "stop":true}
+```
+
+And `R-ATO-03`:
+
+```json
+{"id":"R-ATO-03","when":{"all":[
+  {"fact":"f.failed_logins_45m","op":"gte","value":2},
+  {"fact":"f.mins_since_sim_swap","op":"lte","value":60}]},
+ "then":{"decision":"HOLD","reason":"ACCOUNT_TAKEOVER"},
+ "stop":false}
+```
+
+Verify against the practice file at seq 6: `f.out_count_10m = 0` so the `any` is false →
+R-ATO-02 does not match; `f.failed_logins_45m = 2` and `f.mins_since_sim_swap = 15` →
+R-ATO-03 matches → `HOLD`, not a stop, so evaluation continues (no further rule anyway).
+`balance_after = 65000` = 80000 − 15000, because a **HOLD reserves** the amount.
+
+**Also note:** the R-2 wording puts the outcome *first* ("Decline it as an account
+takeover and freeze the account when three things come together: ..."). The compiler must
+handle outcome-first.
+
+---
+
+## 9. Session state machine
+
+### Per-session state
+
+```
+SessionState:
+  session_id
+  config             # night_start, night_end, hold_capacity_per_hour, gap_timeout_ms, accounts
+  accounts: {account_id: AccountState}   # balance, frozen, reserved, hold_open
+  customers: {customer_id: CustomerState}
+  ruleset: CompiledRuleset | None        # current live ruleset
+  ruleset_version
+  history: []                             # processed events, in seq order
+  responses: {seq: Response}              # stored answers (idempotency)
+  payloads: {seq: hash}                   # for PAYLOAD_MISMATCH
+  pending: {seq: Event}                   # buffered, not yet processed
+  next_expected_seq
+  session_end_seen
+  holds_used_by_hour: {hour: count}
+  confirmed_fraud_payees: set()
+```
+
+### Ordering and the gap timeout
+
+* Events arrive out of order. We **buffer** anything with `seq > next_expected_seq` and
+  process it only when the gap is filled.
+* `gap_timeout_ms` (1500 ms in practice) is how long to wait for a missing event before
+  deciding it will never arrive.
+* **This is a wall-clock wait, so it must not block the event loop.** The request for the
+  event that fills the gap waits; other sessions proceed concurrently.
+* When the wait expires, the missing seq is **skipped** — the night continues with the
+  next available seq. The skipped seq is never processed later (that would be a
+  `STALE_SEQ`).
+* **Strictly increasing with `seq`** means the `ts` of a skipped event is known to be
+  before the next event. Our feature windows use `ts`, so a skipped event simply never
+  enters the history.
+
+### `STALE_SEQ` vs `PAYLOAD_MISMATCH`
+
+* `PAYLOAD_MISMATCH` (409): the seq **has** arrived before with a **different** payload.
+  We compare a canonical hash of the event body (excluding `received_at`, which the
+  network may vary). Same seq, same payload → **idempotent replay**: return the stored
+  response verbatim, do not re-apply money.
+* `STALE_SEQ` (409): the event's seq is **behind** `next_expected_seq` and was never
+  processed — the night has already moved past it without it. (A duplicate of a
+  processed seq is *not* stale; it is idempotent.)
+
+### `SESSION_END` and the night boundary
+
+* `seq = N` is always `SESSION_END`. When we process it, the night is complete.
+* An event arriving for a session that already ended → `STALE_SEQ`.
+* If `SESSION_END` is itself missing (the gap timeout fires), the session stays open until
+  the grader stops using it. We must not crash or leak memory across many sessions.
+
+### Idempotency
+
+* The stored response for a seq is returned **byte-identical** on replay.
+* Money is applied exactly once per seq. The response is stored **after** the money effect
+  is applied, atomically with the state mutation.
+
+---
+
+## 10. Concurrency and isolation
+
+* Several nights run at once, with bursts of up to ~30 concurrent requests.
+* **Isolation:** every `session_id` gets its own `SessionState`. No shared mutable state
+  between sessions — no globals, no module-level caches keyed by anything but a session.
+* **Concurrency within a session:** two requests for the same session may arrive
+  concurrently (e.g. seq 4 and seq 3 out of order). They must not interleave
+  state mutations. Use a **per-session `asyncio.Lock`** around the
+  read-buffer-process-store critical section. The lock must be held for the *entire*
+  wait-for-gap + process sequence, or the gap-wait must be done outside the lock.
+* **Different sessions never block each other.** A per-session lock achieves this.
+* **Single-process deployment, in-memory state, per-session `asyncio` locks.**
+  **This is a hard requirement, not a preference** — see §10.1.
+* Response must be well under the 8 s per-request budget. Target < 100 ms.
+
+### 10.1 The hosting constraint that shapes the architecture
+
+The service **must** run as a long-lived process with state that survives between
+requests. It cannot be a stateless serverless function.
+
+**Why this is settled (verified against Vercel's published limits, Dec 2026):**
+
+| Constraint | Our requirement | Verdict |
+|---|---|---|
+| Serverless memory does not survive between invocations | Per-session state must persist for the whole 48-hour window | **Fatal** |
+| Hobby plan caps at 10 concurrent executions | Grader runs several nights at once, bursts of ~30 requests | **Fatal** |
+| Hobby instances are not kept warm (cold starts) | 90 s health readiness, 8 s per-request budget | **Risky** |
+| Deploying a Docker container to Vercel runs it as a Vercel Function (Container runtime is beta) | Same stateless/hibernation model | **Does not help** |
+
+So: **a persistent VM with a public HTTPS URL.** Concretely, one of:
+
+* **Oracle Cloud Always Free** — Ampere A1 `VM.Standard.A1.Flex`, 2 OCPU / 12 GB RAM.
+  The most generous always-free tier available, and it is a *real VM* that stays up.
+  Deploy the Docker image and put Caddy in front for automatic HTTPS (Caddy gets a
+  Let's Encrypt cert for free and renews it).
+* **Any always-on container platform** with a real instance (Fly.io with
+  `min_machines_running = 1`, Render, Railway, DigitalOcean, a Raspberry Pi at home).
+
+**The architectural consequence:** session state lives in the **process memory of a
+single long-running server**. Therefore:
+
+* **Exactly one worker process.** `uvicorn --workers 1`. Never `--workers 4` — the
+  sessions would be split across four separate memories and every multi-request night
+  would diverge.
+* **A restart loses every in-flight session.** Mitigated by (a) deploying once and not
+  touching it, (b) `restart: unless-stopped` on the service unit, and (c) a supervisor
+  that restarts the process on crash. A night that is in progress during a crash is
+  lost — that is why the "no redeploys after 10:00 PM" rule matters operationally.
+* **No external database.** A Redis/Postgres round-trip per request would add latency
+  and a failure mode we cannot debug in the remaining hours. The state is small (a few
+  hundred events per night, a few hundred nights) and fits in memory.
+* **Do not put the service behind a serverless adapter.** No Vercel functions, no
+  Cloudflare Workers, no Lambda — all lose in-process state between requests.
+
+**If the team has no VM available and cannot get one in time**, the fallback that still
+satisfies the contract is a **Fly.io machine with `min_machines_running = 1`** (a real
+VM, not a function) — but confirm the machine does not scale to zero, because a
+scaled-to-zero machine loses all session state on wake.
+
+**Do not use Vercel for this service.** It is a fine place to host the README and the
+demo video, but `/decide` must never live there.
+
+---
+
+## 11. Analyst verdicts (§10.4)
+
+An `ANALYST_VERDICT` names an earlier event by `ref_seq`.
+
+* If the stored decision for `ref_seq` was **HOLD** and the hold is **still open**:
+  * `FRAUD` → the reserved amount is **released** to the sender (the hold becomes a
+    decline in effect; the money goes back).
+  * `LEGIT` → the reservation becomes a **final debit** (captured), and on an INTERNAL
+    transfer the receiving A- account is credited.
+* In **every other case** the verdict has **no money effect**: the event was not a HOLD,
+  was already resolved, was never processed, was given up, is still in the future, or is
+  not a money event.
+* A `FRAUD` verdict on a `TRANSFER` also **tells us its payee is a fraudster**, whatever
+  we decided about that transfer. From then on, `counterparty.confirmed_fraud` is true for
+  every transfer to that payee. A repeated verdict changes nothing more.
+
+**Note:** `ANALYST_VERDICT` is a non-money event → its response is the plain ACK
+(`{"decision":"ACK","reason_codes":["NONE"],"matched_rules":[],"actions":[]}`) — the
+money effect is invisible in the response.
+
+---
+
+## 12. FREEZE (§10.5)
+
+* Every later money-out event from a frozen account is declined at step 2 with
+  `["ACCOUNT_FROZEN"]`.
+* Money coming in is **not** affected.
+* A freeze lasts for the rest of the night and **cannot be undone**.
+
+---
+
+## 13. HOLD and analyst capacity (§10.3)
+
+* The analysts can take at most `hold_capacity_per_hour` holds **in each hour, by the
+  Dhaka clock, in which the held events happened**.
+* **Only final HOLDs use capacity.** A HOLD turned into an APPROVE at step 5 does not.
+* **Capacity never comes back during that hour**, not even when an analyst resolves a
+  hold.
+* `txn.hour` is the Dhaka hour of the event (0–23) — the hour bucket key.
+
+---
+
+## 14. Reason codes
+
+**Fraud families (used by rules):** `ACCOUNT_TAKEOVER`, `MULE_ACTIVITY`,
+`SOCIAL_ENGINEERING_SCAM`, `CARD_TESTING`, `DORMANT_REACTIVATION`, `NONE`.
+
+**System codes (set by the pipeline, never by rules):** `ACCOUNT_FROZEN`,
+`INSUFFICIENT_FUNDS`, `HOLD_CAPACITY_EXCEEDED`.
+
+---
+
+## 15. Module map
+
+```
+src/nightwatch/
+  api/
+    app.py            # FastAPI app: GET /health, POST /decide
+    schemas.py        # request/response models
+    errors.py         # error codes -> HTTP status mapping
+    deps.py           # app wiring, lifespan
+  core/
+    types.py          # Event, Config, RuleSet, CompiledRule, Condition, Decision...
+    clock.py          # Dhaka-hour helpers, window math, minutes-since
+    text.py           # NFC + casefold normalisation, number/boundary parsing
+    pipeline.py       # the 7-step decision pipeline (§5)
+  compile/
+    compiler.py       # English -> CompiledRule
+    grammar.py        # clause splitting, connective detection
+    leaf.py           # name/operator/value resolution against the keyword table
+    keywords.py       # the closed keyword vocabulary + plain-name aliases
+    outcome.py        # outcome-part parsing (decision/reason/freeze/stop)
+  features/
+    registry.py       # THE keyword table: every fact and feature, verbatim from the PDF
+    evaluate.py       # fact/feature computation for a given event + history
+    windows.py        # window predicates, counting, summing, maxing, "since"
+  state/
+    session.py        # SessionState
+    store.py          # session registry, per-session locks
+    ledger.py         # balances, reservations, credits, freezes
+  engine.py           # rule evaluation over a compiled ruleset
+```
+
+---
+
+## 16. Open risks
+
+| Risk | Mitigation |
+|---|---|
+| **Wrong host → stateless → total failure** | §10.1. Deploy on a persistent VM, one worker, verify with a live two-request test before submitting |
+| **A restart mid-evaluation loses every session** | Deploy once, no redeploys after 10:00 PM, `restart: unless-stopped`, systemd/docker healthcheck |
+| Compiler mis-parses a rule | Ground-truth test against Night 0's two rules; a table of paraphrases per keyword; **fail loudly (422) rather than guess** |
+| Feature window off-by-one on the boundary | The window is **inclusive at both ends**: `ts ∈ [t−W, t]`. Unit-test with an event exactly on the boundary |
+| `f.failed_logins_45m` counts the *current* event? | Table says the current event does not count. Follow literally, per feature |
+| Feature "current event also counts" set | Only the features that explicitly say so: `f.agents_90m`, `f.cp_senders_30m`, `f.payers_60m`, `f.senders_15m`, `f.senders_to_cp_60m`, `f.card_max_120m` |
+| Gap timeout blocks the loop | Per-session lock; wait **outside** the global path; other sessions unaffected |
+| Multi-worker state split | Single worker, in-memory — enforced in the systemd unit and the Dockerfile CMD |
+| Facts map contains an extra key | Extra keys are not graded, but a **missing** key is a lost check. Be exact about *which* features a rule reads |
+| A rule reads a feature the night never has | The feature is `null` in the `facts` map and the leaf is false |
+| Out-of-order delivery changes `ts` ordering | `ts` is strictly increasing with `seq`, so **buffering by `seq` also orders `ts`**. Use `seq` order for history, not arrival order |
+| GitHub repo made public too early | The rulebook: keep private until 10:00 PM, public by 10:05 PM. Automate with a scheduled toggle, not a manual click at 10:02 PM |
+| Deployment URL changes at the last minute | Submit the final URL and **verify it 5 minutes before the deadline** |
+
+---
+
+## 17. Professional standards for this build
+
+This is a hackathon with four hours, but the repo is a deliverable that judges read
+(complete README, tech stack, AI assistant disclosure) and a teammate must be able to
+explain. The code should read like a real service, not a script.
+
+**Non-negotiables**
+
+* **Typed.** Every public function has type hints. `mypy --strict` on `src/` is clean.
+* **Documented.** Every module has a module docstring explaining *why* it exists, not
+  what it does. Public functions have docstrings that quote the PDF sentence they
+  implement, so a reader can trace any line back to the spec.
+* **Structured logging.** `structlog` or stdlib `logging` with a JSON formatter.
+  Log `session_id`, `seq`, `type`, `decision`, `matched_rules`, `duration_ms` on every
+  `/decide`. **Never** log the raw customer payload at INFO — memo text, names and
+  amounts are PII-shaped even though the data is synthetic. Never log a compiled
+  ruleset's full text at INFO; log it at DEBUG.
+* **Typed errors.** A hierarchy of exception classes (`NightWatchError` and subclasses
+  `ValidationError`, `CompilationError`, `StateError`) — not bare `except Exception`
+  with a print.
+* **No silent failures.** Every catch block either recovers in a documented way or
+  re-raises with context. No `pass` in an `except` block.
+* **Configuration from the environment.** No hardcoded hosts, ports, secrets or URLs.
+  A `Settings` object built from `os.environ` with typed fields and defaults.
+* **Tests are part of the deliverable.** Unit tests for pure logic, integration tests
+  for the HTTP surface. Aim for the risky paths to be covered, not for a coverage
+  number.
+* **Lint and format.** `ruff check` and `ruff format` clean. `mypy --strict` clean.
+  A `pre-commit` config so the team cannot commit broken code by accident.
+
+**What "professional" does NOT mean here**
+
+* No microservices. No message queue. No database. No Redis. No ORM. No DI framework.
+* No over-engineering behind an interface with one implementation "in case we swap it
+  later" — we are not swapping it later.
+* No abstractions for hypothetical requirements. The keyword table is the one thing
+  that genuinely needs to be data-driven, and it is.
+* **The one real architectural line:** `core/` and `compile/` and `features/` are pure
+  functions over plain data with no I/O and no framework imports. `api/` is the only
+  layer that knows about HTTP. `state/` owns the mutable session state. That boundary
+  is what makes the whole thing testable without a running server, and it is worth
+  defending.
+
+**Repository hygiene**
+
+* Conventional commits: `feat:`, `fix:`, `test:`, `docs:`, `refactor:`, `chore:`.
+  The rulebook wants "regular commits" and a commit hash — the commit history should
+  look like a real project, which means many small commits, not three giant ones.
+* Every commit passes CI (lint + types + tests).
+* A `CHANGELOG.md` that reads like one.
+* `LICENSE` — MIT, with the team name and the year.

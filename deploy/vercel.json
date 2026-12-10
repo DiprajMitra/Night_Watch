@@ -1,0 +1,28 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "notes": [
+    "DO NOT deploy the /decide API to Vercel.",
+    "",
+    "Night Watch is a STATEFUL service: it keeps per-session state (balances,",
+    "hold reservations, freezes, event history) in the memory of a long-running",
+    "process, and that state must survive for the whole 48-hour evaluation window.",
+    "",
+    "Vercel serverless functions are stateless - process memory does not survive",
+    "between invocations. The Hobby plan also caps at 10 concurrent executions",
+    "while the grader runs several nights at once with bursts of ~30 requests, and",
+    "Hobby instances are not kept warm (cold starts threaten the 90 s health",
+    "readiness window). Deploying a Docker container to Vercel does not help: the",
+    "Container runtime runs it as a Vercel Function with the same model.",
+    "",
+    "Deploy to a persistent VM instead - see deploy/systemd/nightwatch.service and",
+    "deploy/caddy/Caddyfile. This file exists only so that an accidental `vercel",
+    "deploy` fails loudly rather than silently producing a service that loses every",
+    "session on the first request."
+  ],
+  "builds": [
+    {
+      "src": "api/health.py",
+      "use": "@vercel/python"
+    }
+  ]
+}
