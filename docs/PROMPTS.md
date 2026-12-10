@@ -582,6 +582,27 @@ src/nightwatch/api/deps.py
 src/nightwatch/config.py
   - A typed Settings object built from os.environ (pydantic-settings): host, port,
     log level, session TTL, gap timeout override. No hardcoded values anywhere else.
+  - Use env_prefix="NIGHTWATCH_" and name the fields EXACTLY like this, because the
+    deployment environment variables are already set on Render and must match:
+      NIGHTWATCH_ENV                  -> env (default "development")
+      NIGHTWATCH_WORKERS              -> workers (default 1; MUST stay 1 - multiple
+                                         workers split session state across separate
+                                         process memories and every multi-request night
+                                         diverges. Reject or ignore values > 1.)
+      NIGHTWATCH_SESSION_TTL_SECONDS  -> session_ttl_seconds (default 172800 = 48 h;
+                                         the evaluation window is 48 hours, so do not
+                                         default to 24 h)
+      NIGHTWATCH_MAX_BODY_BYTES       -> max_body_bytes (default 262144 = 256 KB)
+      NIGHTWATCH_MAX_CONCURRENT_REQUESTS -> max_concurrent_requests (default 64)
+      NIGHTWATCH_RATE_LIMIT_PER_MINUTE   -> rate_limit_per_minute (default 120)
+      NIGHTWATCH_HOST / NIGHTWATCH_PORT -> host / port (default "0.0.0.0" / 8000)
+      NIGHTWATCH_LOG_LEVEL            -> log_level (default "INFO")
+      NIGHTWATCH_GAP_TIMEOUT_SECONDS  -> gap_timeout_seconds (optional override)
+  - Every one of these must actually be READ by the code that enforces it. The
+    body-size cap, the concurrency cap and the rate limit are enforced from
+    Settings, not from a literal in the module. Add a test that sets a tiny
+    max_body_bytes and asserts a larger body is rejected - a Settings field that
+    nothing reads is worse than no field at all, because it looks configured.
 
 src/nightwatch/main.py
   - uvicorn entrypoint. ONE worker.
@@ -674,15 +695,22 @@ Do this:
 3. Security hardening (DESIGN.md section 18). The service is public and
    unauthenticated by design - the grader sends no credentials, so auth would break
    every check - but it must not be unprotected.
-   - Request body size cap: 256 KB. Check Content-Length AND cap the read. A body
-     that is too large is 400 INVALID_FIELD.
-   - Max concurrent in-flight requests: 64, with a fast 503 beyond that. The grader
-     bursts ~30, so the limit must be well above that.
-   - Per-IP rate limit on /decide: 120 requests/minute. Generous enough that the
-     grader's bursts never trip it.
+   Every limit below is read from Settings, NOT hardcoded in the module that
+   enforces it. The deployment already sets these environment variables, and a
+   limit that ignores its configuration is a limit that cannot be tuned.
+
+   - Request body size cap: 256 KB (Settings.max_body_bytes). Check Content-Length
+     AND cap the read. A body that is too large is 400 INVALID_FIELD.
+   - Max concurrent in-flight requests: 64 (Settings.max_concurrent_requests),
+     with a fast 503 beyond that. The grader bursts ~30, so the limit must be well
+     above that.
+   - Per-IP rate limit on /decide: 120 requests/minute
+     (Settings.rate_limit_per_minute). Generous enough that the grader's bursts
+     never trip it.
    - Session cap: at most 500 live sessions. Evict the LEAST RECENTLY USED, never the
      oldest - an active night must never be evicted for a new one.
-   - Session TTL: 48 hours, so a legitimate night is never evicted mid-flight.
+   - Session TTL: 48 hours (Settings.session_ttl_seconds), so a legitimate night is
+     never evicted mid-flight.
    - Ruleset limits: at most 500 rules, at most 8 KB per rule text, capped total
      size. Over the limit -> 422 COMPILATION_FAILED (not a crash).
    - Compiler recursion depth limit: 20. Deeper nesting -> CompilationError ->
