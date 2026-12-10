@@ -45,7 +45,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Final
 
-from nightwatch.core.errors import ConflictError, StateError
+from nightwatch.core.errors import CompilationError, ConflictError, StateError
 from nightwatch.core.types import Event
 from nightwatch.state.session import SessionState
 
@@ -210,6 +210,15 @@ def classify(state: SessionState, event: Event) -> Arrival:
             stored = state.responses.get(seq)
             if stored is not None:
                 return Arrival(kind="replay", event=event, stored_response=stored)
+            if seq in state.failed_seqs:
+                # The seq was answered with a 422: the ruleset did not
+                # compile. Rule Language section 1.8: "The event still takes
+                # its seq's turn, and a duplicate of it also gets 422."
+                raise CompilationError(
+                    f"the ruleset of seq {seq} of session {state.session_id} "
+                    "did not compile",
+                    code="COMPILATION_FAILED",
+                )
             # The payload was seen but the response is gone: the state is
             # inconsistent, and there is nothing honest to return.
             raise StateError(f"seq {seq} of session {state.session_id} has no stored response")

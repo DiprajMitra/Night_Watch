@@ -319,6 +319,54 @@ class TestGapTimeout:
         assert state is not None
         assert [event.seq for event in state.history] == [1, 2, 3]
 
+    async def test_several_events_behind_one_gap_are_all_answered(self):
+        # Night 0's shape: three events arrive while the night is waiting for
+        # a seq that never comes, and every one of them must still get an
+        # answer. The gap timeout skips the missing seq and the drain then
+        # processes the buffered run.
+        dispatcher = NightDispatcher(SessionStore())
+        await dispatcher.decide(start_event(gap_timeout_ms=50))
+        early = [asyncio.create_task(dispatcher.decide(make_event(seq))) for seq in (4, 5, 6)]
+        for task in early:
+            await asyncio.wait_for(task, timeout=2)
+
+        state = dispatcher.store.get("S-014")
+        assert state is not None
+        assert state.next_expected_seq == 7
+        assert [event.seq for event in state.history] == [1, 4, 5, 6]
+        assert sorted(state.responses) == [1, 4, 5, 6]
+
+    async def test_a_gap_is_given_up_once_and_not_once_per_waiter(self):
+        # Every buffered request waits on the SAME gap, so the gap must be
+        # given up exactly once - the night advances by ONE seq per gap
+        # timeout, not by one seq per waiter.
+        dispatcher = NightDispatcher(SessionStore())
+        await dispatcher.decide(start_event(gap_timeout_ms=50))
+        early = [asyncio.create_task(dispatcher.decide(make_event(seq))) for seq in (4, 5, 6)]
+        for task in early:
+            await asyncio.wait_for(task, timeout=2)
+
+        state = dispatcher.store.get("S-014")
+        assert state is not None
+        # seq 2 and seq 3 never arrived, so the night gave up on seq 2 at the
+        # first gap timeout, gave up on seq 3 at the second one, and then
+        # processed the run 4, 5, 6. Three waiters, two gaps, two skips.
+        assert state.next_expected_seq == 7
+        assert 2 not in state.responses
+        assert 3 not in state.responses
+
+    async def test_a_second_gap_is_waited_out_before_the_next_skip(self):
+        # Two gaps in a row: seq 2, 3 and 4 all never arrive. Each gap gets
+        # its own wait, and the night advances one seq per gap.
+        dispatcher = NightDispatcher(SessionStore())
+        await dispatcher.decide(start_event(gap_timeout_ms=50))
+        early = asyncio.create_task(dispatcher.decide(make_event(5)))
+        await asyncio.wait_for(early, timeout=3)
+        state = dispatcher.store.get("S-014")
+        assert state is not None
+        assert [event.seq for event in state.history] == [1, 5]
+        assert state.next_expected_seq == 6
+
 
 class TestOutOfOrder:
     """An out-of-order arrival gives the same answers as an in-order one."""

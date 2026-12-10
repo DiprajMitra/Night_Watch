@@ -78,6 +78,57 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   truth (both wordings of R-ATO-02 compile to the same tree, and to exactly
   the JSON Rule Language section 1.7 prints), the grammar, the leaf, the
   outcome, the refusals, and the wanted box.
+- The per-session state (`src/nightwatch/state/session.py`): the
+  `SessionState` of DESIGN.md section 9, field for field — the config, the
+  accounts, the customers, the live ruleset, the history, the stored answers,
+  the payload hashes, the pending buffer, `next_expected_seq`, the analyst
+  capacity used per Dhaka hour and the confirmed fraudsters. The available
+  balance is `balance - reserved`, so a HOLD lowers what the customer can
+  spend without lowering what the account holds.
+- The ledger (`src/nightwatch/state/ledger.py`): the six money operations —
+  `apply_debit`, `apply_credit`, `apply_reserve`, `release_reservation`,
+  `capture_reservation` and `freeze`. A reservation belongs to the HOLD event
+  that created it, so a later `ANALYST_VERDICT` on that seq can release it
+  (FRAUD) or capture it (LEGIT). An impossible state raises rather than
+  quietly producing a wrong balance.
+- The session registry (`src/nightwatch/state/store.py`): an in-memory map of
+  the nights, one `asyncio.Lock` PER SESSION so that two nights never block
+  each other, and a janitor that evicts a session nobody has touched for the
+  idle timeout — but never one that still holds a buffered event.
+- The ordering layer (`src/nightwatch/core/ordering.py`): the three arrivals
+  of section 8.4 — an idempotent replay, a `PAYLOAD_MISMATCH` and a
+  `STALE_SEQ` — the buffering of an early event, the drain of the buffered
+  run, and the skip of a seq the gap timeout gave up on. An event's identity
+  is its canonical payload: the pack's fields minus `received_at`, which the
+  network delays differently on each delivery, and minus any field the pack
+  does not define.
+- The decision pipeline (`src/nightwatch/core/pipeline.py`): the seven steps
+  of Problem Statement section 10.2, with the money effect of section 10.1 —
+  APPROVE debits, HOLD reserves, DECLINE changes nothing, money coming in is
+  always credited even into a frozen account, and an approved INTERNAL
+  transfer credits the receiving A- account immediately.
+- The analyst verdicts (`src/nightwatch/core/verdicts.py`): FRAUD releases
+  the reservation and marks the payee as a fraudster whatever was decided
+  about that transfer; LEGIT captures the reservation and credits the
+  receiver of a held INTERNAL transfer; every other case is a no-op.
+- The dispatcher (`src/nightwatch/core/dispatch.py`): the seam between the
+  API layer and everything below it. It classifies an arrival, buffers an
+  early event, waits OUTSIDE the session lock for the event's turn (holding
+  the lock across the wait would deadlock the night), then drains the buffer
+  in seq order and answers each request with the response of ITS OWN seq.
+- The state test suite (`tests/unit/test_state.py`): the ledger arithmetic
+  and the session state, including the analyst capacity that is never given
+  back within its Dhaka hour.
+- The ordering test suite (`tests/unit/test_ordering.py`): the canonical
+  hash, the three arrivals, the idempotent replay, the gap timeout, the
+  out-of-order wave, the isolation of two sessions and the janitor.
+- The pipeline test suite (`tests/unit/test_pipeline.py`): the seven steps,
+  the frozen account, the insufficient funds, the internal transfer, the
+  hold capacity, the freeze action, the verdicts and the concurrency — thirty
+  requests across five sessions with no cross-talk and no lost money.
+- The Night 0 replay (`tests/integration/test_night0_replay.py`): the whole
+  practice night, delivered in the pack's order `[1, 2, 5, 6, 7, 4, 3]` and
+  answered field by field against the pack's own expected bodies.
 
 ### Changed
 - `scripts/replay_night.py`: removed dead code in the wave-ordering helper and
@@ -90,6 +141,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   gives `f.payers_60m` "The current event does not count", unlike its three
   otherwise-identical siblings; and `f.out_sum_30m_inc` does count the
   current event.
+- `src/nightwatch/core/engine.py`: the rule engine now combines the matched
+  rules by the STRICTEST decision — DECLINE > HOLD > APPROVE — and the reason
+  codes carry only the reasons of the matched rules that share the winning
+  decision.
+- `src/nightwatch/features/evaluate.py`: the facts map is now keyed in the
+  order the rules READ the facts, not alphabetically, because the pack's own
+  answers are written that way and the map goes on the wire as a JSON object.
+  `compute_evaluation_facts` adds the `event.*` paths the rules read, which
+  the RESPONSE deliberately does not echo.
 
 ### Notes
 - The service is stateful by design and therefore targets a persistent VM with a

@@ -38,6 +38,7 @@ And section 10.4, for the verdicts:
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import pytest
 
@@ -777,6 +778,84 @@ class TestConcurrency:
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiting
+
+    async def test_interleaved_out_of_order_requests_lose_no_money(self):
+        # Thirty requests, five sessions, every session's events delivered in
+        # REVERSE seq order and all five sessions interleaved. Each request
+        # therefore waits for its turn, and the money must still move exactly
+        # once per event.
+        dispatcher = NightDispatcher(SessionStore())
+        sessions = [f"S-{index}" for index in range(5)]
+
+        await asyncio.gather(
+            *(
+                dispatcher.decide(start_event(make_config(), session_id=session_id))
+                for session_id in sessions
+            )
+        )
+
+        requests: list[asyncio.Task[dict[str, Any]]] = []
+        for seq in (7, 6, 5, 4, 3, 2):
+            for session_id in sessions:
+                requests.append(
+                    asyncio.create_task(
+                        dispatcher.decide(money_out_event(seq, 1000, session_id=session_id))
+                    )
+                )
+        results = await asyncio.gather(*requests)
+
+        # Every request got an answer, and every answer is its own.
+        assert len(results) == 30
+        assert all(response["decision"] == "APPROVE" for response in results)
+
+        for session_id in sessions:
+            state = dispatcher.store.get(session_id)
+            assert state is not None
+            account = state.accounts["A-113"]
+            assert account.balance == 80000 - 6 * 1000
+            assert account.available == 80000 - 6 * 1000
+            assert [event.seq for event in state.history] == [1, 2, 3, 4, 5, 6, 7]
+            assert sorted(state.responses) == [1, 2, 3, 4, 5, 6, 7]
+
+    async def test_a_wave_of_out_of_order_requests_keeps_every_answer(self):
+        # The grader's shape: a wave of events arrives out of order, each one
+        # landing while the night is still waiting for the seq in front of it.
+        # Every request must still get its OWN answer - the one for its own
+        # seq, not the one for its neighbour.
+        dispatcher = NightDispatcher(SessionStore())
+        sessions = [f"S-{index}" for index in range(5)]
+
+        await asyncio.gather(
+            *(
+                dispatcher.decide(start_event(make_config(), session_id=session_id))
+                for session_id in sessions
+            )
+        )
+
+        # The wave: seqs 5, 6 and 7 arrive before seqs 3 and 4.
+        wave = [5, 6, 7, 3, 4]
+        requests: dict[tuple[str, int], asyncio.Task[dict[str, Any]]] = {}
+        for seq in wave:
+            for session_id in sessions:
+                requests[(session_id, seq)] = asyncio.create_task(
+                    dispatcher.decide(money_out_event(seq, 1000, session_id=session_id))
+                )
+            await asyncio.sleep(0.005)
+
+        for (session_id, seq), task in requests.items():
+            response = await asyncio.wait_for(task, timeout=2)
+            assert response["decision"] == "APPROVE"
+            # The balance_after belongs to the request's OWN seq: each event
+            # spends 1000 Taka, so the seq's answer reports the balance after
+            # its own debit. The night processes seqs 3 to 7, so seq N leaves
+            # 80000 - (N - 2) * 1000 behind.
+            assert response["balance_after"] == 80000 - (seq - 2) * 1000, f"{session_id} seq {seq}"
+
+        for session_id in sessions:
+            state = dispatcher.store.get(session_id)
+            assert state is not None
+            assert [event.seq for event in state.history] == [1, 3, 4, 5, 6, 7]
+            assert state.accounts["A-113"].balance == 80000 - 5 * 1000
 
 
 class TestStoredResponses:

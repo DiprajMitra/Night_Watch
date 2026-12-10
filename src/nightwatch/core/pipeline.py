@@ -157,9 +157,7 @@ def _explanation(
 
     text = " ".join(parts)
     if facts:
-        rendered = ", ".join(
-            f"{name}={_render_fact_value(value)}" for name, value in facts.items()
-        )
+        rendered = ", ".join(f"{name}={_render_fact_value(value)}" for name, value in facts.items())
         text = f"{text}; facts: {rendered}."
     return text
 

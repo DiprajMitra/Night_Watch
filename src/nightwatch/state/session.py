@@ -28,6 +28,11 @@ field. Every field there earns its place:
     The stored answers, keyed by seq, and the canonical hash of each event's
     payload. Together they make a duplicate an IDEMPOTENT REPLAY and a changed
     payload a ``PAYLOAD_MISMATCH``.
+``failed_seqs``
+    The seqs that were answered with a 422 because their ruleset did not
+    compile. Rule Language section 1.8: "The event still takes its seq's
+    turn, and a duplicate of it also gets 422." So the seq is remembered
+    without a response, and a duplicate is answered with the same 422.
 ``pending``
     The events that arrived early and are waiting for their gap to fill.
 ``next_expected_seq``
@@ -196,6 +201,7 @@ class SessionState:
     history: list[Event] = field(default_factory=list)
     responses: dict[int, Response] = field(default_factory=dict)
     payload_hashes: dict[int, str] = field(default_factory=dict)
+    failed_seqs: set[int] = field(default_factory=set)
     pending: dict[int, Event] = field(default_factory=dict)
     next_expected_seq: int = 1
     session_end_seen: bool = False

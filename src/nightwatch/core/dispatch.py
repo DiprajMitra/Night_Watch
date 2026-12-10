@@ -41,12 +41,13 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from nightwatch.core.errors import NightWatchError
+from nightwatch.core.errors import CompilationError, NightWatchError
 from nightwatch.core.ordering import (
     buffer,
     classify,
     commit,
     drain,
+    payload_hash,
     skip_missing,
 )
 from nightwatch.core.pipeline import process_event
@@ -244,6 +245,14 @@ class NightDispatcher:
             state = self.store.get_or_create(session_id)
             stored = state.responses.get(event.seq)
             if stored is None:
+                if event.seq in state.failed_seqs:
+                    # The event's ruleset did not compile. It took its seq's
+                    # turn, and it has no answer because it was never decided.
+                    raise CompilationError(
+                        f"the ruleset of seq {event.seq} of session {session_id} "
+                        "did not compile",
+                        code="COMPILATION_FAILED",
+                    )
                 # The event was skipped before its turn. That cannot happen
                 # for an event we buffered ourselves, but the state must never
                 # lie about a response.
@@ -273,59 +282,9 @@ class NightDispatcher:
         same gap. The others keep waiting: their own seq may still be
         processed by the drain that follows the skip.
 
-        Args:
-            session_id: The session id.
-            runtime: The session's runtime machinery.
-            waiter: The waiter.
-        """
-        deadline = self._deadline(session_id, runtime)
-        while not waiter.event.is_set():
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                break
-            try:
-                await asyncio.wait_for(waiter.event.wait(), timeout=remaining)
-            except TimeoutError:
-                break
-
-        if waiter.event.is_set():
-            return
-
-        # The gap did not fill in time. Skip the missing seq, unless somebody
-        # else has already skipped it.
-        lock = self.store.lock_for(session_id)
-        async with lock:
-            state = self.store.get_or_create(session_id)
-            if runtime.gap_deadline is None:
-                # Somebody else already skipped the gap and moved the night
-                # on. This waiter's own seq may still be pending, so it keeps
-                # waiting for its own turn.
-                skipped = False
-            else:
-                skip_missing(state)
-                runtime.gap_deadline = None
-                skipped = True
-            runtime.wake()
-            responses = self._process_ready(state, None)
-            for seq in responses:
-                runtime.wake_for(seq)
-
-        if skipped or waiter.event.is_set():
-            return
-
-        # The night moved on without this waiter's seq. Keep waiting for it,
-        # with a fresh deadline, until the night catches up with it.
-        await self._wait_again(session_id, runtime, waiter)
-
-    async def _wait_again(
-        self, session_id: str, runtime: _SessionRuntime, waiter: _Waiter
-    ) -> None:
-        """Wait for a seq that is still behind the night.
-
-        The night has moved past the gap, but this waiter's own seq has not
-        been processed yet - it is still buffered, waiting for the seqs before
-        it. The night keeps moving, one skipped seq at a time, until it
-        reaches this one.
+        The loop repeats: after a skip the night may still be behind the
+        waiter's seq, in which case there is another gap to wait out, and the
+        wait starts again with a fresh deadline.
 
         Args:
             session_id: The session id.
@@ -333,27 +292,69 @@ class NightDispatcher:
             waiter: The waiter.
         """
         while not waiter.event.is_set():
+            deadline = self._deadline(session_id, runtime)
+            await self._sleep_until(waiter, deadline)
+            if waiter.event.is_set():
+                return
+
+            # The gap did not fill in time. Skip the missing seq, unless
+            # somebody else has already skipped it.
             lock = self.store.lock_for(session_id)
             async with lock:
                 state = self.store.get_or_create(session_id)
-                if state.responses.get(waiter.seq) is not None:
-                    return
-                if waiter.seq not in state.pending:
-                    # The seq is neither buffered nor processed: it was
-                    # skipped. Nothing more can happen for it.
-                    return
-                if runtime.gap_deadline is None:
-                    runtime.gap_deadline = (
-                        asyncio.get_running_loop().time() + self._timeout_seconds(session_id)
-                    )
-                deadline = runtime.gap_deadline
+                if runtime.gap_deadline is not None:
+                    skip_missing(state)
+                    runtime.gap_deadline = None
+                runtime.wake()
+                responses = self._process_ready(state, None)
+                for seq in responses:
+                    runtime.wake_for(seq)
+
+            if waiter.event.is_set():
+                return
+
+            # The night may still be behind this waiter's seq. If so there is
+            # another gap to wait out, and the wait starts again with a fresh
+            # deadline.
+            if not await self._still_waiting(session_id, waiter):
+                return
+
+    async def _sleep_until(self, waiter: _Waiter, deadline: float) -> None:
+        """Wait for the waiter's event, or until the deadline.
+
+        Args:
+            waiter: The waiter.
+            deadline: The loop time at which the wait gives up.
+        """
+        while not waiter.event.is_set():
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
-                continue
+                return
             try:
                 await asyncio.wait_for(waiter.event.wait(), timeout=remaining)
             except TimeoutError:
-                continue
+                return
+
+    async def _still_waiting(self, session_id: str, waiter: _Waiter) -> bool:
+        """Whether the waiter's seq is still waiting for its turn.
+
+        A seq is still waiting when it is neither answered nor skipped: it is
+        still sitting in the buffer, behind the night. When the night has
+        caught up with it, or when it has been given up on, the wait is over.
+
+        Args:
+            session_id: The session id.
+            waiter: The waiter.
+
+        Returns:
+            True if the waiter must keep waiting.
+        """
+        lock = self.store.lock_for(session_id)
+        async with lock:
+            state = self.store.get_or_create(session_id)
+            if state.responses.get(waiter.seq) is not None:
+                return False
+            return waiter.seq in state.pending
 
     def _deadline(self, session_id: str, runtime: _SessionRuntime) -> float:
         """The wall-clock deadline of the current gap wait.
@@ -396,6 +397,12 @@ class NightDispatcher:
         The first event - the one the caller sent - is processed first, and
         the buffered ones follow it in seq order.
 
+        A ruleset that does not compile is the one failure that does not stop
+        the drain: the event still takes its seq's turn, so the night moves
+        past it and the events behind it are still decided. The failure is
+        remembered and re-raised to the caller of the event that failed, so
+        that request gets its 422.
+
         Args:
             state: The session's state.
             first: The event the caller sent, or None when the drain was
@@ -403,14 +410,31 @@ class NightDispatcher:
 
         Returns:
             The responses, by seq.
+
+        Raises:
+            CompilationError: If the caller's own event failed to compile.
         """
         responses: dict[int, Response] = {}
+        failure: CompilationError | None = None
 
         if first is not None:
-            responses[first.seq] = self._process_one(state, first)
+            try:
+                responses[first.seq] = self._process_one(state, first)
+            except CompilationError as exc:
+                failure = exc
 
         for event in drain(state):
-            responses[event.seq] = self._process_one(state, event)
+            try:
+                responses[event.seq] = self._process_one(state, event)
+            except CompilationError:
+                # A buffered event that does not compile still takes its
+                # turn. Its own request is waiting for it, so the failure is
+                # remembered against the seq; the caller of THAT event finds
+                # it when it looks for its answer.
+                state.failed_seqs.add(event.seq)
+
+        if failure is not None:
+            raise failure
 
         return responses
 
@@ -421,14 +445,36 @@ class NightDispatcher:
         stored immediately afterwards, under the event's seq. The two happen
         inside the session's lock, so money is applied exactly once per seq.
 
+        A ruleset that does not compile is the one case where the seq's turn
+        is taken WITHOUT a response to store. Rule Language section 1.8: "If
+        you cannot compile a ruleset, answer 422 {"error":"COMPILATION_FAILED"}.
+        The event still takes its seq's turn, and a duplicate of it also gets
+        422." So the seq is committed - the night moves past it - and the
+        payload is remembered, but no response is stored, because there was
+        no answer to give.
+
         Args:
             state: The session's state.
             event: The event.
 
         Returns:
             The response body.
+
+        Raises:
+            CompilationError: If the event's ruleset does not compile. The
+                event's seq has been committed by the time it is raised.
         """
-        response = process_event(state, event)
+        try:
+            response = process_event(state, event)
+        except CompilationError:
+            # The ruleset did not compile. The event still takes its seq's
+            # turn, so the night moves past it, and the payload is recorded
+            # so that a duplicate is recognised as a duplicate - and is
+            # answered with the same 422.
+            state.payload_hashes[event.seq] = payload_hash(event)
+            state.failed_seqs.add(event.seq)
+            state.next_expected_seq = event.seq + 1
+            raise
         state.responses[event.seq] = response
         commit(state, event)
         if event.type == "SESSION_END":

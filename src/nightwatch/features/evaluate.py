@@ -457,11 +457,7 @@ def _event_paths_in(ruleset: CompiledRuleset) -> list[str]:
     Returns:
         The paths, e.g. ``["event.amount"]``.
     """
-    return [
-        keyword
-        for keyword in facts_in_reading_order(ruleset)
-        if keyword.startswith("event.")
-    ]
+    return [keyword for keyword in facts_in_reading_order(ruleset) if keyword.startswith("event.")]
 
 
 def facts_in_reading_order(ruleset: CompiledRuleset | None) -> list[str]:
